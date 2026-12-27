@@ -1,0 +1,29 @@
+services:
+  youtube-lite:
+    build: .
+    container_name: youtube-lite
+    restart: unless-stopped
+    ports:
+      - "3691:3691"
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "2"
+    environment:
+      - PORT=3691
+      - DATA_DIR=/data
+      - STREAM_MODE=hd
+      - TARGET_HEIGHT=720
+      - VIDEO_CACHE_MAX_MB=600
+      - MAX_CONCURRENT_YTDLP=1
+      # Optional: pre-load a public playlist on startup
+      # - DEFAULT_PLAYLIST_URL=https://www.youtube.com/playlist?list=PL...
+      # Optional: path to Netscape cookies.txt inside /data if needed
+      # - YTDLP_COOKIES_FILE=/data/cookies.txt
+      # Set DEBUG_LOGS=1 only when troubleshooting playback
+      - MAX_PLAYLIST_ITEMS=200
+    volumes:
+      - ./data:/data
+      - ./server.py:/app/server.py:ro
+      - ./public:/app/public:ro

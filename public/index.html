@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>YouTube Lite</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="YouTube Lite">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="icon" type="image/png" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/styles.css?v=2">
+</head>
+<body>
+  <div id="app">
+    <!-- Top Bar -->
+    <div id="topbar">
+      <div id="brand">
+        <span id="brand-icon">&#9654;</span>
+        <span id="brand-name">YouTube Lite</span>
+      </div>
+      <div id="url-wrap">
+        <input id="playlist-input" type="text" placeholder="Playlist URL/ID, @handle, or channel name" autocomplete="off" autocorrect="off" autocapitalize="none">
+      </div>
+      <button id="load-btn" class="top-btn primary" type="button">Load</button>
+      <button id="save-btn" class="top-btn" type="button" title="Save playlist bookmark">Save</button>
+      <button id="saved-btn" class="top-btn" type="button" title="Saved playlists">Saved</button>
+      <button id="refresh-btn" class="top-btn" type="button" title="Refresh playlist">&#8635;</button>
+    </div>
+
+    <!-- Split Workspace: Video Left / Upcoming Playlist Right -->
+    <div id="workspace">
+      <div id="player-pane">
+        <div id="video-shell">
+          <div id="video-frame">
+            <video id="video-player" controls playsinline webkit-playsinline preload="metadata"></video>
+            <div id="video-empty">
+              <div id="video-empty-icon">&#9654;</div>
+              <div id="video-empty-title">Load a Public YouTube Playlist</div>
+              <div id="video-empty-sub">Paste a playlist URL or ID above and tap Load.</div>
+            </div>
+          </div>
+        </div>
+
+        <div id="now-panel">
+          <div id="now-title">Nothing Selected</div>
+          <div id="now-meta">
+            <a id="now-channel" href="#" target="_blank" rel="noopener" title="Open all videos from this channel in a new tab"></a>
+            <span id="now-pos"></span>
+          </div>
+
+          <div id="controls-row">
+            <button id="btn-prev" class="ctrl-btn" type="button" disabled="disabled">&#9664;&#9664; Prev</button>
+            <button id="btn-play" class="ctrl-btn primary" type="button" disabled="disabled">&#9654; Play</button>
+            <button id="btn-next" class="ctrl-btn" type="button" disabled="disabled">Next &#9654;&#9654;</button>
+            <button id="btn-autoplay" class="ctrl-btn toggle on" type="button">Auto-Play: ON</button>
+            <button id="btn-shuffle" class="ctrl-btn toggle" type="button">Shuffle</button>
+            <button id="btn-repeat" class="ctrl-btn toggle" type="button">Repeat: Off</button>
+            <button id="btn-mode" class="ctrl-btn toggle on" type="button">Mode: Remux (720p)</button>
+            <button id="btn-fullscreen" class="ctrl-btn" type="button" disabled="disabled">&#x26F6; Fullscreen</button>
+            <a id="yt-link" class="ctrl-btn link-btn hidden" href="#" target="_blank" rel="noopener">YouTube &#8599;</a>
+          </div>
+        </div>
+      </div>
+
+      <div id="queue-pane">
+        <div id="queue-header">
+          <div id="queue-title-wrap">
+            <div id="queue-title">Up Next</div>
+            <div id="queue-subtitle">No playlist loaded</div>
+          </div>
+          <div id="queue-tabs">
+            <button id="tab-upcoming" class="tab-btn active" type="button">Up Next</button>
+            <button id="tab-all" class="tab-btn" type="button">All</button>
+            <button id="tab-channel" class="tab-btn" type="button">Channel</button>
+          </div>
+        </div>
+        <div id="queue-list" class="scroll-y">
+          <div class="empty-list">Upcoming videos from your playlist will appear here.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="hidden"></div>
+
+  <!-- Saved Playlists Modal -->
+  <div id="modal-overlay" class="hidden">
+    <div id="modal-box">
+      <div id="modal-header">
+        <span id="modal-title">Saved Playlists</span>
+        <button id="modal-close" class="modal-close-btn" type="button">&times;</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/app.js?v=4"></script>
+</body>
+</html>
