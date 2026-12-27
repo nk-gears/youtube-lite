@@ -666,6 +666,147 @@
     el("modal-overlay").className = "hidden";
   }
 
+  function copyTextFromTextarea(ta) {
+    try {
+      ta.focus();
+      ta.select();
+      if (ta.setSelectionRange) ta.setSelectionRange(0, ta.value.length);
+    } catch (e) {}
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        navigator.clipboard.writeText(ta.value).then(function () {
+          showToast("Copied to clipboard");
+        }, function () {
+          fallbackExecCopy(ta);
+        });
+        return;
+      } catch (e) {}
+    }
+    fallbackExecCopy(ta);
+  }
+
+  function fallbackExecCopy(ta) {
+    var ok = false;
+    try {
+      ta.focus();
+      ta.select();
+      if (ta.setSelectionRange) ta.setSelectionRange(0, ta.value.length);
+      ok = document.execCommand("copy");
+    } catch (e) {
+      ok = false;
+    }
+    if (ok) {
+      showToast("Copied to clipboard");
+    } else {
+      showToast("Text selected — tap Copy on iOS menu", false);
+    }
+  }
+
+  function openPullModal() {
+    el("modal-title").textContent = "Shared Clipboard";
+    var body = el("modal-body");
+    body.innerHTML = '<div class="empty-list">Pulling from server...</div>';
+    el("modal-overlay").className = "";
+
+    xhrJSON("GET", "/api/clip", null, function (err, data) {
+      if (err || !data) {
+        body.innerHTML = '<div class="empty-list">' + esc(err || "Failed to pull text.") + '</div>';
+        return;
+      }
+      body.innerHTML = "";
+      var text = data.text || "";
+      var shareExample = window.location.origin + "/clip?text=YOUR_URL_OR_TEXT";
+      if (!text) {
+        body.innerHTML =
+          '<div class="empty-list">No shared text or URL stored on the server yet.</div>' +
+          '<div class="clip-hint">Share from your phone via GET:<br><code>' + esc(shareExample) + '</code></div>';
+        return;
+      }
+
+      var ta = document.createElement("textarea");
+      ta.className = "clip-textarea";
+      ta.readOnly = true;
+      ta.value = text;
+      body.appendChild(ta);
+
+      var meta = document.createElement("div");
+      meta.className = "clip-meta";
+      var tsText = data.updated_at ? ("Updated " + formatWatchedAt(data.updated_at)) : "";
+      meta.textContent = (tsText ? (tsText + " · ") : "") + text.length + " chars";
+      body.appendChild(meta);
+
+      var acts = document.createElement("div");
+      acts.className = "clip-actions";
+
+      var copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "ctrl-btn primary";
+      copyBtn.textContent = "Copy";
+      copyBtn.onclick = function () {
+        copyTextFromTextarea(ta);
+      };
+      acts.appendChild(copyBtn);
+
+      if (/youtube\.com|youtu\.be/i.test(text)) {
+        var openLink = document.createElement("a");
+        openLink.className = "ctrl-btn link-btn";
+        openLink.href = trim(text);
+        openLink.target = "_blank";
+        openLink.rel = "noopener";
+        openLink.textContent = "Open ↗";
+        acts.appendChild(openLink);
+
+        if (looksLikePlaylist(text) || /\/(@|channel\/|c\/|user\/)/i.test(text)) {
+          var loadBtn = document.createElement("button");
+          loadBtn.type = "button";
+          loadBtn.className = "ctrl-btn";
+          loadBtn.textContent = "Load Here";
+          loadBtn.onclick = function () {
+            closeModal();
+            el("playlist-input").value = trim(text);
+            loadInput(trim(text), false);
+          };
+          acts.appendChild(loadBtn);
+        }
+      } else if (/^https?:\/\//i.test(trim(text))) {
+        var webLink = document.createElement("a");
+        webLink.className = "ctrl-btn link-btn";
+        webLink.href = trim(text);
+        webLink.target = "_blank";
+        webLink.rel = "noopener";
+        webLink.textContent = "Open ↗";
+        acts.appendChild(webLink);
+      }
+
+      var clrBtn = document.createElement("button");
+      clrBtn.type = "button";
+      clrBtn.className = "ctrl-btn";
+      clrBtn.textContent = "Clear";
+      clrBtn.onclick = function () {
+        xhrJSON("DELETE", "/api/clip", null, function (delErr) {
+          if (delErr) { showToast("Clear failed", true); return; }
+          showToast("Clipboard cleared");
+          openPullModal();
+        });
+      };
+      acts.appendChild(clrBtn);
+
+      body.appendChild(acts);
+
+      var hint = document.createElement("div");
+      hint.className = "clip-hint";
+      hint.innerHTML = 'Send from phone via GET: <code>' + esc(shareExample) + '</code>';
+      body.appendChild(hint);
+
+      // Select text immediately so older iOS 9 users can tap Copy in one step if needed
+      try {
+        ta.focus();
+        ta.select();
+        if (ta.setSelectionRange) ta.setSelectionRange(0, ta.value.length);
+      } catch (e) {}
+    });
+  }
+
   // --- Playback ---
   function buildStreamUrl(item) {
     var base = item.stream_url || ("/stream/" + encodeURIComponent(item.id) + ".mp4");
@@ -1142,6 +1283,7 @@
         renderQueue();
       }
     };
+    el("pull-btn").onclick = openPullModal;
     el("history-clear-btn").onclick = function () {
       if (!state.watchHistory.length) return;
       if (!window.confirm("Clear all watch history?")) return;

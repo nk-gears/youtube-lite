@@ -14,6 +14,8 @@ Features:
 - **Favorite Channels Dropdown (server-side):** Predefined channel list loaded from `data/fav_channels.json` (`/api/fav-channels`); selecting one auto-populates the search box with the channel name and loads its videos.
 - **Published Date & Clickable Channel Links:** Every video displays its approximate published date (`youtubetab:approximate_date`) and clickable channel name (no original description); tapping a channel name opens `/?channel=<query>&name=<display_name>` in a new browser tab with that channel prepopulated in the search box.
 - **Watch History (server-side):** Top-bar **`History`** button shows recently played videos with watched time, play count, completed status, one-tap replay, per-item remove, and clear-all, stored in `data/watch_history.json` (capped at `MAX_WATCH_HISTORY=150`).
+- **Global Favorites (server-side):** Top-bar **★** button next to `History` lists all favorited videos across every channel and playlist (with full snapshots in `data/video_meta.json`).
+- **Shared Clipboard (`Pull`):** Share any URL or text from a phone via `GET /clip?text=...` (or `/api/clip?text=...`), then tap **`Pull`** in the top bar on the iPad to view and copy it to the iOS clipboard (with one-tap **Open** / **Load Here** for YouTube URLs).
 - **720p H.264/AAC MP4 remuxing & bounded LRU cache (`hd` mode, default when `ffmpeg` is available):** Downloads & remuxes native `avc1` (`136` 720p) + `mp4a` (`140` AAC-LC) tracks via `yt-dlp` + `ffmpeg -c copy -movflags +faststart` (zero re-encoding) into `data/video_cache` (bounded by `VIDEO_CACHE_MAX_MB`), served with exact RFC-7233 `206 Partial Content` + `Content-Range` so iOS 9.3.5 / 10.3.3 Safari `<video>` plays and scrubs natively without YouTube's modern JS/TLS. Falls back automatically to direct progressive MP4 proxying (`direct` mode using `yt-dlp -j` exact headers).
 - **Thumbnail proxying** (`/thumb/<video_id>.jpg`) so iOS 9.3.5 / 10.3.3 avoids expired TLS root certs on `i.ytimg.com`.
 
@@ -95,6 +97,7 @@ docker compose up -d --build
 | `/api/fav-channels/<id>` | `DELETE` | Remove a predefined favorite channel |
 | `/api/watch-history` | `GET`, `POST`, `DELETE` | List, record (deduplicated, play count + completed, capped by `MAX_WATCH_HISTORY`), or clear watch history (`data/watch_history.json`) |
 | `/api/watch-history/<id>` | `DELETE` | Remove a single entry from watch history |
+| `/api/clip` / `/clip` | `GET`, `POST`, `DELETE` | Shared clipboard drop stored in `data/clipboard.json`. Send via `GET /clip?text=<value>` (aliases `t`, `url`, `u`) or `POST`; retrieve via `GET` (plain text on `/clip`, JSON on `/api/clip`); clear via `DELETE` |
 | `/thumb/<video_id>.jpg` | `GET`, `HEAD` | Proxies `https://i.ytimg.com/vi/<video_id>/mqdefault.jpg` (cached 24h) |
 | `/stream/<video_id>.mp4[?mode=remux|direct]` | `GET`, `HEAD` | Optional `?mode=remux` (alias `hd`) or `?mode=direct` overrides server default `STREAM_MODE`; in `hd`/`remux` mode, remuxes native 720p H.264/AAC to cached `+faststart` MP4 and serves RFC-7233 `206` ranges (`416` on out-of-range); falls back to direct proxy using `yt-dlp -j` exact headers |
 | `/client-log?m=<msg>` | `GET` | Diagnostic beacon logging playback/error events + `User-Agent` to stdout |

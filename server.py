@@ -59,6 +59,8 @@ VIDEO_META_FILE = os.path.join(DATA_DIR, "video_meta.json")
 FAV_CHANNELS_FILE = os.environ.get("FAV_CHANNELS_FILE", os.path.join(DATA_DIR, "fav_channels.json"))
 WATCH_HISTORY_FILE = os.path.join(DATA_DIR, "watch_history.json")
 MAX_WATCH_HISTORY = max(10, int(os.environ.get("MAX_WATCH_HISTORY", "150")))
+CLIPBOARD_FILE = os.path.join(DATA_DIR, "clipboard.json")
+MAX_CLIPBOARD_LEN = int(os.environ.get("MAX_CLIPBOARD_LEN", "16384"))
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,64}$")
@@ -72,6 +74,7 @@ _playlists_lock = threading.Lock()
 _meta_lock = threading.Lock()
 _fav_channels_lock = threading.Lock()
 _history_lock = threading.Lock()
+_clip_lock = threading.Lock()
 _video_locks_guard = threading.Lock()
 _video_locks = {}      # video_id -> threading.Lock()
 _ytdlp_sem = threading.Semaphore(MAX_CONCURRENT_YTDLP)
@@ -468,6 +471,38 @@ def save_watch_history(items):
         os.replace(tmp, WATCH_HISTORY_FILE)
 
 
+def load_clipboard():
+    with _clip_lock:
+        if not os.path.exists(CLIPBOARD_FILE):
+            return {"text": "", "updated_at": 0}
+        try:
+            with open(CLIPBOARD_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return {
+                        "text": str(data.get("text") or ""),
+                        "updated_at": int(data.get("updated_at") or 0),
+                    }
+        except Exception:
+            pass
+        return {"text": "", "updated_at": 0}
+
+
+def save_clipboard(text):
+    clean = str(text or "")[:MAX_CLIPBOARD_LEN]
+    entry = {
+        "text": clean,
+        "updated_at": int(time.time() * 1000),
+    }
+    with _clip_lock:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = CLIPBOARD_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(entry, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, CLIPBOARD_FILE)
+    return entry
+
+
 def _extract_published_info(entry):
     """Return (unix_ts_int_or_0, 'YYYY-MM-DD' or '') from a yt-dlp flat-playlist entry."""
     for key in ("upload_date", "release_date"):
@@ -818,6 +853,10 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
             self.handle_watch_history(path)
             return
 
+        if path == "/api/clip" or path == "/clip":
+            self.handle_clip(parsed.query, plain_mode=(path == "/clip"))
+            return
+
         if path.startswith("/thumb/"):
             self.proxy_thumbnail(path[len("/thumb/"):], is_head=is_head)
             return
@@ -1100,6 +1139,63 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
                 return
             save_watch_history(next_items)
             self.send_json(200, {"deleted": vid})
+            return
+
+        self.send_json(405, {"error": "Method not allowed"})
+
+    def handle_clip(self, query, plain_mode=False):
+        if self.command == "DELETE":
+            entry = save_clipboard("")
+            if plain_mode:
+                self.send_text(200, "Cleared")
+            else:
+                self.send_json(200, {"ok": True, "text": entry["text"], "updated_at": entry["updated_at"]})
+            return
+
+        if self.command == "GET":
+            qs = urllib.parse.parse_qs(query, keep_blank_values=False)
+            incoming = None
+            for key in ("text", "t", "url", "u"):
+                vals = qs.get(key)
+                if vals and vals[0] != "":
+                    incoming = vals[0]
+                    break
+            if incoming is not None:
+                entry = save_clipboard(incoming)
+                if plain_mode:
+                    self.send_text(200, "Saved (%d chars)" % len(entry["text"]))
+                else:
+                    self.send_json(200, {"ok": True, "text": entry["text"], "updated_at": entry["updated_at"], "length": len(entry["text"])})
+                return
+            entry = load_clipboard()
+            if plain_mode:
+                self.send_text(200, entry["text"])
+            else:
+                self.send_json(200, {"ok": True, "text": entry["text"], "updated_at": entry["updated_at"], "length": len(entry["text"])})
+            return
+
+        if self.command == "POST":
+            raw = self.read_request_body() or b""
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            text = ""
+            if "application/json" in ctype:
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                    text = str(body.get("text") or body.get("url") or "")
+                except Exception:
+                    self.send_json(400, {"error": "Invalid JSON"})
+                    return
+            else:
+                try:
+                    text = raw.decode("utf-8")
+                except Exception:
+                    self.send_json(400, {"error": "Invalid UTF-8 body"})
+                    return
+            entry = save_clipboard(text)
+            if plain_mode:
+                self.send_text(200, "Saved (%d chars)" % len(entry["text"]))
+            else:
+                self.send_json(200, {"ok": True, "text": entry["text"], "updated_at": entry["updated_at"], "length": len(entry["text"])})
             return
 
         self.send_json(405, {"error": "Method not allowed"})

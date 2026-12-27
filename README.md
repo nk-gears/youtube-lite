@@ -24,6 +24,8 @@ YouTube Lite keeps those iPads useful by moving YouTube extraction, TLS, and opt
 - **Controls & Bookmarks:** Prev / Play-Pause / Next, **Auto-Play**, **Shuffle**, **Repeat** (`Off` / `All` / `One`), **Playback Speed** (`0.75x`–`2x`, remembered across refreshes), **Fullscreen** (`webkitEnterFullscreen` on iOS), and server-side saved bookmarks (`data/playlists.json`).
 - **Icon Filters & Video Flags (server-side):** Compact icon-only filter bar (**All**, **Unplayed**, **Favorites**, **Archived**) with per-video quick toggles stored in `data/video_meta.json` (shared across devices; videos are automatically marked played when they finish).
 - **Watch History (server-side):** Click **History** in the top bar to review recently played videos (with watched time, play count, and completed status), replay them instantly, remove individual entries, or clear history (`data/watch_history.json`).
+- **Global Favorites (★):** Click the **★** icon next to **History** to view all favorited videos across every channel and playlist (synced across devices).
+- **Shared Clipboard (`Pull`):** Send any URL or text from your phone via `GET http://<server>:3691/clip?text=<url_or_text>` (or `/api/clip?text=...`), then tap **Pull** on your iPad to view and copy it directly to the iOS clipboard (plus quick **Open** / **Load Here** buttons for YouTube links).
 - **Thumbnail Proxy:** Serves video thumbnails via `/thumb/<video_id>.jpg` so old iPads never hit TLS errors on `i.ytimg.com`.
 - **Raspberry Pi Friendly:**
   - Low idle footprint (~15 MiB RAM, ~0.03% CPU on a 1 GB Pi)
