@@ -948,6 +948,32 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
                 "played": bool(body["played"]) if "played" in body else bool(curr.get("played")),
                 "updated_at": int(time.time() * 1000),
             }
+            # Preserve or save video metadata snapshot so Global Favorites works across channels/playlists
+            title = str(body.get("title") or curr.get("title") or "").strip()[:200]
+            channel = str(body.get("channel") or curr.get("channel") or "").strip()[:120]
+            ch_id = str(body.get("channel_id") or curr.get("channel_id") or "").strip()
+            if ch_id and not CHANNEL_ID_RE.match(ch_id):
+                ch_id = ""
+            dur = body.get("duration")
+            dur_sec = int(dur) if isinstance(dur, (int, float)) and dur > 0 else int(curr.get("duration") or 0)
+            pub_ts = body.get("published_ts")
+            pub_ts_int = int(pub_ts) if isinstance(pub_ts, (int, float)) and pub_ts > 0 else int(curr.get("published_ts") or 0)
+            pub_date = str(body.get("published_date") or curr.get("published_date") or "").strip()[:10]
+            yt_url = str(body.get("youtube_url") or curr.get("youtube_url") or "").strip()
+            if title:
+                entry["title"] = title
+            if channel:
+                entry["channel"] = channel
+            if ch_id:
+                entry["channel_id"] = ch_id
+            if dur_sec:
+                entry["duration"] = dur_sec
+            if pub_ts_int:
+                entry["published_ts"] = pub_ts_int
+            if pub_date:
+                entry["published_date"] = pub_date
+            if yt_url:
+                entry["youtube_url"] = yt_url
             if entry["fav"] or entry["archived"] or entry["played"]:
                 meta[vid] = entry
             else:
@@ -1421,6 +1447,8 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(size))
             if ext in (".png", ".jpg", ".jpeg", ".ico"):
                 self.send_header("Cache-Control", "public, max-age=604800")
+            elif ext == ".html":
+                self.send_header("Cache-Control", "no-store, max-age=0")
             else:
                 self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")

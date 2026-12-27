@@ -206,22 +206,68 @@
     return { fav: !!m.fav, archived: !!m.archived, played: !!m.played };
   }
 
-  function loadVideoMeta() {
+  function loadVideoMeta(renderAfter) {
     xhrJSON("GET", "/api/video-meta", null, function (err, data) {
       if (err || !data || !data.items) return;
       state.videoMeta = data.items;
       updateNowActionIcons();
-      renderQueue();
+      if (renderAfter !== false) renderQueue();
     });
   }
 
-  function updateVideoMeta(vid, patch) {
+  function getGlobalFavItems() {
+    var out = [];
+    for (var vid in state.videoMeta) {
+      if (!state.videoMeta.hasOwnProperty(vid)) continue;
+      var m = state.videoMeta[vid];
+      if (!m || !m.fav) continue;
+      out.push({
+        id: vid,
+        title: m.title || vid,
+        channel: m.channel || "",
+        channel_id: m.channel_id || "",
+        duration: m.duration || 0,
+        published_ts: m.published_ts || 0,
+        published_date: m.published_date || "",
+        thumbnail: "/thumb/" + vid + ".jpg",
+        stream_url: "/stream/" + vid + ".mp4",
+        youtube_url: m.youtube_url || ("https://www.youtube.com/watch?v=" + vid),
+        updated_at: m.updated_at || 0
+      });
+    }
+    out.sort(function (a, b) {
+      return (b.updated_at || 0) - (a.updated_at || 0);
+    });
+    return out;
+  }
+
+  function updateVideoMeta(vid, patch, itemObj) {
     if (!vid) return;
-    var prev = getVideoMeta(vid);
+    var prev = state.videoMeta[vid] ? {
+      fav: !!state.videoMeta[vid].fav,
+      archived: !!state.videoMeta[vid].archived,
+      played: !!state.videoMeta[vid].played,
+      updated_at: state.videoMeta[vid].updated_at || 0,
+      title: state.videoMeta[vid].title || "",
+      channel: state.videoMeta[vid].channel || "",
+      channel_id: state.videoMeta[vid].channel_id || "",
+      duration: state.videoMeta[vid].duration || 0,
+      published_ts: state.videoMeta[vid].published_ts || 0,
+      published_date: state.videoMeta[vid].published_date || "",
+      youtube_url: state.videoMeta[vid].youtube_url || ""
+    } : { fav: false, archived: false, played: false };
     var next = {
       fav: (patch.fav !== undefined) ? !!patch.fav : prev.fav,
       archived: (patch.archived !== undefined) ? !!patch.archived : prev.archived,
-      played: (patch.played !== undefined) ? !!patch.played : prev.played
+      played: (patch.played !== undefined) ? !!patch.played : prev.played,
+      updated_at: new Date().getTime(),
+      title: (itemObj && itemObj.title) ? itemObj.title : (prev.title || ""),
+      channel: (itemObj && itemObj.channel) ? itemObj.channel : (prev.channel || ""),
+      channel_id: (itemObj && itemObj.channel_id) ? itemObj.channel_id : (prev.channel_id || ""),
+      duration: (itemObj && itemObj.duration) ? itemObj.duration : (prev.duration || 0),
+      published_ts: (itemObj && itemObj.published_ts) ? itemObj.published_ts : (prev.published_ts || 0),
+      published_date: (itemObj && itemObj.published_date) ? itemObj.published_date : (prev.published_date || ""),
+      youtube_url: (itemObj && itemObj.youtube_url) ? itemObj.youtube_url : (prev.youtube_url || "")
     };
     if (next.fav || next.archived || next.played) {
       state.videoMeta[vid] = next;
@@ -235,6 +281,13 @@
     if (patch.fav !== undefined) body.fav = next.fav;
     if (patch.archived !== undefined) body.archived = next.archived;
     if (patch.played !== undefined) body.played = next.played;
+    if (next.title) body.title = next.title;
+    if (next.channel) body.channel = next.channel;
+    if (next.channel_id) body.channel_id = next.channel_id;
+    if (next.duration) body.duration = next.duration;
+    if (next.published_ts) body.published_ts = next.published_ts;
+    if (next.published_date) body.published_date = next.published_date;
+    if (next.youtube_url) body.youtube_url = next.youtube_url;
     xhrJSON("POST", "/api/video-meta", body, function (err) {
       if (err) {
         if (prev.fav || prev.archived || prev.played) state.videoMeta[vid] = prev;
@@ -315,6 +368,7 @@
   function getActiveListForFilter() {
     if (state.queueTab === "channel") return state.channelItems;
     if (state.queueTab === "history") return state.watchHistory;
+    if (state.queueTab === "favs") return getGlobalFavItems();
     return state.items;
   }
 
@@ -835,7 +889,7 @@
     favBtn.innerHTML = svgStar();
     favBtn.onclick = function (ev) {
       if (ev && ev.stopPropagation) ev.stopPropagation();
-      updateVideoMeta(item.id, { fav: !getVideoMeta(item.id).fav });
+      updateVideoMeta(item.id, { fav: !getVideoMeta(item.id).fav }, item);
     };
 
     var playedBtn = document.createElement("button");
@@ -845,7 +899,7 @@
     playedBtn.innerHTML = svgCheck();
     playedBtn.onclick = function (ev) {
       if (ev && ev.stopPropagation) ev.stopPropagation();
-      updateVideoMeta(item.id, { played: !getVideoMeta(item.id).played });
+      updateVideoMeta(item.id, { played: !getVideoMeta(item.id).played }, item);
     };
 
     var archBtn = document.createElement("button");
@@ -855,7 +909,7 @@
     archBtn.innerHTML = svgArchive();
     archBtn.onclick = function (ev) {
       if (ev && ev.stopPropagation) ev.stopPropagation();
-      updateVideoMeta(item.id, { archived: !getVideoMeta(item.id).archived });
+      updateVideoMeta(item.id, { archived: !getVideoMeta(item.id).archived }, item);
     };
 
     actions.appendChild(favBtn);
@@ -873,6 +927,8 @@
     el("tab-channel").className = "tab-btn" + (state.queueTab === "channel" ? " active" : "");
     var hBtn = el("history-btn");
     if (hBtn) hBtn.className = "top-btn" + (state.queueTab === "history" ? " active" : "");
+    var fBtn = el("favs-btn");
+    if (fBtn) fBtn.className = "top-btn fav-top-btn" + (state.queueTab === "favs" ? " active" : "");
     var cBtn = el("history-clear-btn");
     if (cBtn) cBtn.className = "filter-clear-btn" + ((state.queueTab === "history" && state.watchHistory.length) ? "" : " hidden");
   }
@@ -882,6 +938,29 @@
     listEl.innerHTML = "";
     renderQueueTabsOnly();
     updateFilterButtons();
+
+    if (state.queueTab === "favs") {
+      var favList = getGlobalFavItems();
+      el("queue-title").textContent = "Favorites (" + favList.length + ")";
+      el("queue-subtitle").textContent = "Saved across all channels & playlists";
+      if (!favList.length) {
+        listEl.innerHTML = '<div class="empty-list">No favorited videos yet. Tap the star icon on any video to save it here.</div>';
+        return;
+      }
+      var currFavId = (state.currentIndex >= 0 && state.currentIndex < state.items.length) ? state.items[state.currentIndex].id : "";
+      for (var fv = 0; fv < favList.length; fv++) {
+        (function (item, idx) {
+          var isCurr = currFavId && item.id === currFavId;
+          var row = buildQueueRow(item, idx, isCurr, function () {
+            state.playlist = { id: "favs", kind: "favs", title: "Favorites", url: "" };
+            state.items = favList;
+            prepareVideo(idx, true);
+          });
+          listEl.appendChild(row);
+        })(favList[fv], fv);
+      }
+      return;
+    }
 
     if (state.queueTab === "history") {
       if (!state.watchHistory.length) {
@@ -1053,6 +1132,16 @@
         renderQueue();
       }
     };
+    el("favs-btn").onclick = function () {
+      if (state.queueTab === "favs") {
+        state.queueTab = "upcoming";
+        renderQueue();
+      } else {
+        state.queueTab = "favs";
+        loadVideoMeta(true);
+        renderQueue();
+      }
+    };
     el("history-clear-btn").onclick = function () {
       if (!state.watchHistory.length) return;
       if (!window.confirm("Clear all watch history?")) return;
@@ -1195,18 +1284,18 @@
     // Current video meta action buttons
     el("now-fav").onclick = function () {
       if (state.currentIndex < 0 || state.currentIndex >= state.items.length) return;
-      var vid = state.items[state.currentIndex].id;
-      updateVideoMeta(vid, { fav: !getVideoMeta(vid).fav });
+      var cur = state.items[state.currentIndex];
+      updateVideoMeta(cur.id, { fav: !getVideoMeta(cur.id).fav }, cur);
     };
     el("now-played").onclick = function () {
       if (state.currentIndex < 0 || state.currentIndex >= state.items.length) return;
-      var vid = state.items[state.currentIndex].id;
-      updateVideoMeta(vid, { played: !getVideoMeta(vid).played });
+      var cur = state.items[state.currentIndex];
+      updateVideoMeta(cur.id, { played: !getVideoMeta(cur.id).played }, cur);
     };
     el("now-archive").onclick = function () {
       if (state.currentIndex < 0 || state.currentIndex >= state.items.length) return;
-      var vid = state.items[state.currentIndex].id;
-      updateVideoMeta(vid, { archived: !getVideoMeta(vid).archived });
+      var cur = state.items[state.currentIndex];
+      updateVideoMeta(cur.id, { archived: !getVideoMeta(cur.id).archived }, cur);
     };
 
     // Icon-only queue filter buttons
@@ -1221,6 +1310,7 @@
         el(btnId).onclick = function () {
           state.queueFilter = filterName;
           storageSet("ytlite_queue_filter", filterName);
+          loadVideoMeta(true);
           renderQueue();
         };
       })(filterMap[f][0], filterMap[f][1]);
@@ -1259,7 +1349,7 @@
         var finishedItem = state.items[state.currentIndex];
         recordWatchHistory(finishedItem, true, false);
         if (!getVideoMeta(finishedItem.id).played) {
-          updateVideoMeta(finishedItem.id, { played: true });
+          updateVideoMeta(finishedItem.id, { played: true }, finishedItem);
         }
       }
       if (state.autoPlay || state.repeat === "one") {

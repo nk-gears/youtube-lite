@@ -134,6 +134,21 @@ html, body {
   color: #ffffff;
 }
 
+.fav-top-btn {
+  padding: 0 9px;
+  color: #f5c451;
+}
+
+.fav-top-btn svg {
+  vertical-align: middle;
+}
+
+.fav-top-btn.active {
+  background-color: #3b2f12;
+  border-color: #c69026;
+  color: #f5c451;
+}
+
 .top-btn:active {
   opacity: 0.8;
 }
