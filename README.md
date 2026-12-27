@@ -14,13 +14,16 @@ YouTube Lite keeps those iPads useful by moving YouTube extraction, TLS, and opt
 ## Features
 
 - **Load Public Playlists:** Paste any `youtube.com/playlist?list=...` URL or raw `PL...` playlist ID.
-- **Load Channels:** Enter a channel name, `@handle`, `UC...` ID, or channel URL to browse all videos in that channel via the **Channel** tab. Clicking the channel name under the playing video opens `/?channel=<query>` in a new browser tab.
+- **Predefined Favorite Channels Dropdown (server-side):** Populate `data/fav_channels.json` (see `fav_channels.example.json`) to show a **★ Channels** selector in the top bar; selecting a channel fills the search box with its name and loads its videos automatically.
+- **Published Date & Clickable Channel Name:** Every video in the queue and now-playing bar shows its approximate published date and clickable channel name (no description clutter). Clicking any video's channel name opens that channel's videos in a new browser tab with the channel name prepopulated in the search box (`/?channel=...&name=...`).
 - **Native Hardware H.264/AAC Playback:** Streams strictly H.264 (`avc1`) + AAC (`mp4a`) MP4s with RFC-7233 `206 Partial Content` byte-range support so legacy iOS Safari plays and scrubs smoothly.
 - **Two Switchable Streaming Modes (in the UI):**
   - **Remux (720p):** Downloads separate native 720p H.264 + AAC tracks and remuxes them with `ffmpeg -c copy -movflags +faststart` (zero re-encoding!) into a bounded LRU cache (`VIDEO_CACHE_MAX_MB`), then serves exact local byte ranges.
   - **Direct (360p):** Pure RAM pass-through proxy of progressive format `18` using exact `yt-dlp -j` headers — zero disk writes and faster first start.
 - **Split-Pane Player UI:** `<video controls playsinline webkit-playsinline>` on the left, scrollable **Up Next / All / Channel** queue on the right (stacks vertically on portrait screens).
-- **Controls & Bookmarks:** Prev / Play-Pause / Next, **Auto-Play**, **Shuffle**, **Repeat** (`Off` / `All` / `One`), **Fullscreen** (`webkitEnterFullscreen` on iOS), and server-side saved bookmarks (`data/playlists.json`).
+- **Controls & Bookmarks:** Prev / Play-Pause / Next, **Auto-Play**, **Shuffle**, **Repeat** (`Off` / `All` / `One`), **Playback Speed** (`0.75x`–`2x`, remembered across refreshes), **Fullscreen** (`webkitEnterFullscreen` on iOS), and server-side saved bookmarks (`data/playlists.json`).
+- **Icon Filters & Video Flags (server-side):** Compact icon-only filter bar (**All**, **Unplayed**, **Favorites**, **Archived**) with per-video quick toggles stored in `data/video_meta.json` (shared across devices; videos are automatically marked played when they finish).
+- **Watch History (server-side):** Click **History** in the top bar to review recently played videos (with watched time, play count, and completed status), replay them instantly, remove individual entries, or clear history (`data/watch_history.json`).
 - **Thumbnail Proxy:** Serves video thumbnails via `/thumb/<video_id>.jpg` so old iPads never hit TLS errors on `i.ytimg.com`.
 - **Raspberry Pi Friendly:**
   - Low idle footprint (~15 MiB RAM, ~0.03% CPU on a 1 GB Pi)

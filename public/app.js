@@ -15,6 +15,12 @@
     repeat: "off",        // "off" | "all" | "one"
     streamMode: "remux",  // "remux" (720p cached) | "direct" (360p proxy)
     targetHeight: 720,
+    playbackRate: 1,      // 0.75 | 1 | 1.25 | 1.5 | 2
+    queueFilter: "all",   // "all" | "unplayed" | "fav" | "archived"
+    videoMeta: {},        // video_id -> { fav, archived, played }
+    favChannels: [],      // [{ id, name, query }]
+    watchHistory: [],     // [{ id, title, channel, ..., watched_at, play_count, completed }]
+    lastHistoryId: "",    // deduplicate pause/resume within same video load
     savedPlaylists: [],
     toastTimer: null
   };
@@ -49,6 +55,57 @@
       return h + ":" + mStr + ":" + sStr;
     }
     return m + ":" + sStr;
+  }
+
+  function formatPublishedDate(item) {
+    if (!item) return "";
+    var months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    var ds = String(item.published_date || "");
+    if (/^\d{4}-\d{2}-\d{2}$/.test(ds)) {
+      var yr = ds.substring(0, 4);
+      var mo = parseInt(ds.substring(5, 7), 10) - 1;
+      var dy = parseInt(ds.substring(8, 10), 10);
+      if (mo >= 0 && mo < 12 && dy > 0) {
+        return months[mo] + " " + dy + ", " + yr;
+      }
+      return ds;
+    }
+    var ts = parseInt(item.published_ts, 10) || 0;
+    if (ts > 0) {
+      var d = new Date(ts * 1000);
+      return months[d.getUTCMonth()] + " " + d.getUTCDate() + ", " + d.getUTCFullYear();
+    }
+    return "";
+  }
+
+  function buildChannelHref(item) {
+    if (!item) return "#";
+    var chName = item.channel || "";
+    var chQuery = item.channel_id || chName;
+    if (!chQuery) return "#";
+    var href = "/?channel=" + encodeURIComponent(chQuery);
+    if (chName) href += "&name=" + encodeURIComponent(chName);
+    return href;
+  }
+
+  function loadFavChannels() {
+    xhrJSON("GET", "/api/fav-channels", null, function (err, data) {
+      if (err || !data || !data.items) return;
+      state.favChannels = data.items;
+      var sel = el("fav-channel-select");
+      if (!sel) return;
+      var currVal = sel.value;
+      sel.innerHTML = '<option value="">&#9733; Channels</option>';
+      for (var i = 0; i < state.favChannels.length; i++) {
+        var ch = state.favChannels[i];
+        var opt = document.createElement("option");
+        opt.value = ch.query || ch.name;
+        opt.textContent = ch.name;
+        opt.setAttribute("data-name", ch.name);
+        sel.appendChild(opt);
+      }
+      if (currVal) sel.value = currVal;
+    });
   }
 
   function storageGet(key) {
@@ -124,7 +181,196 @@
     if (rep === "all" || rep === "one" || rep === "off") state.repeat = rep;
     var mode = storageGet("ytlite_stream_mode");
     if (mode === "direct" || mode === "remux") state.streamMode = mode;
+    var rateStr = storageGet("ytlite_playback_rate");
+    var parsedRate = parseFloat(rateStr);
+    if (parsedRate === 0.75 || parsedRate === 1 || parsedRate === 1.25 || parsedRate === 1.5 || parsedRate === 2) {
+      state.playbackRate = parsedRate;
+    }
+    var qf = storageGet("ytlite_queue_filter");
+    if (qf === "all" || qf === "unplayed" || qf === "fav" || qf === "archived") {
+      state.queueFilter = qf;
+    }
+    applyPlaybackRate();
     updateControlStates();
+  }
+
+  function applyPlaybackRate() {
+    var r = state.playbackRate || 1;
+    try { video.defaultPlaybackRate = r; } catch (e) {}
+    try { video.playbackRate = r; } catch (e) {}
+  }
+
+  function getVideoMeta(vid) {
+    var m = state.videoMeta[vid];
+    if (!m) return { fav: false, archived: false, played: false };
+    return { fav: !!m.fav, archived: !!m.archived, played: !!m.played };
+  }
+
+  function loadVideoMeta() {
+    xhrJSON("GET", "/api/video-meta", null, function (err, data) {
+      if (err || !data || !data.items) return;
+      state.videoMeta = data.items;
+      updateNowActionIcons();
+      renderQueue();
+    });
+  }
+
+  function updateVideoMeta(vid, patch) {
+    if (!vid) return;
+    var prev = getVideoMeta(vid);
+    var next = {
+      fav: (patch.fav !== undefined) ? !!patch.fav : prev.fav,
+      archived: (patch.archived !== undefined) ? !!patch.archived : prev.archived,
+      played: (patch.played !== undefined) ? !!patch.played : prev.played
+    };
+    if (next.fav || next.archived || next.played) {
+      state.videoMeta[vid] = next;
+    } else {
+      delete state.videoMeta[vid];
+    }
+    updateNowActionIcons();
+    renderQueue();
+
+    var body = { id: vid };
+    if (patch.fav !== undefined) body.fav = next.fav;
+    if (patch.archived !== undefined) body.archived = next.archived;
+    if (patch.played !== undefined) body.played = next.played;
+    xhrJSON("POST", "/api/video-meta", body, function (err) {
+      if (err) {
+        if (prev.fav || prev.archived || prev.played) state.videoMeta[vid] = prev;
+        else delete state.videoMeta[vid];
+        updateNowActionIcons();
+        renderQueue();
+        showToast("Failed to save flag: " + err, true);
+      }
+    });
+  }
+
+  function itemMatchesFilter(item) {
+    var m = getVideoMeta(item.id);
+    if (state.queueFilter === "fav") return m.fav;
+    if (state.queueFilter === "archived") return m.archived;
+    if (state.queueFilter === "unplayed") return !m.played && !m.archived;
+    return true;
+  }
+
+  function formatWatchedAt(ms) {
+    var n = parseInt(ms, 10) || 0;
+    if (n <= 0) return "";
+    var diffSec = Math.floor((new Date().getTime() - n) / 1000);
+    if (diffSec < 60) return "Just now";
+    if (diffSec < 3600) return Math.floor(diffSec / 60) + "m ago";
+    if (diffSec < 86400) return Math.floor(diffSec / 3600) + "h ago";
+    var d = new Date(n);
+    var months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    return months[d.getMonth()] + " " + d.getDate();
+  }
+
+  function loadWatchHistory(renderAfter) {
+    xhrJSON("GET", "/api/watch-history", null, function (err, data) {
+      if (err || !data || !data.items) return;
+      state.watchHistory = data.items;
+      if (renderAfter || state.queueTab === "history") {
+        renderQueue();
+      }
+    });
+  }
+
+  function recordWatchHistory(item, completed, increment) {
+    if (!item || !item.id) return;
+    var payload = {
+      id: item.id,
+      title: item.title || item.id,
+      channel: item.channel || "",
+      channel_id: item.channel_id || "",
+      duration: item.duration || 0,
+      published_ts: item.published_ts || 0,
+      published_date: item.published_date || "",
+      youtube_url: item.youtube_url || "",
+      increment: increment !== false
+    };
+    if (completed !== undefined) payload.completed = !!completed;
+    xhrJSON("POST", "/api/watch-history", payload, function (err, data) {
+      if (err || !data || !data.item) return;
+      var saved = data.item;
+      var next = [saved];
+      for (var i = 0; i < state.watchHistory.length; i++) {
+        if (state.watchHistory[i].id !== saved.id) next.push(state.watchHistory[i]);
+      }
+      var wasHistoryActive = (state.items === state.watchHistory);
+      var activeId = (state.currentIndex >= 0 && state.currentIndex < state.items.length) ? state.items[state.currentIndex].id : "";
+      state.watchHistory = next;
+      if (wasHistoryActive) {
+        state.items = state.watchHistory;
+        if (activeId) {
+          for (var ai = 0; ai < state.items.length; ai++) {
+            if (state.items[ai].id === activeId) { state.currentIndex = ai; break; }
+          }
+        }
+      }
+      if (state.queueTab === "history") renderQueue();
+    });
+  }
+
+  function getActiveListForFilter() {
+    if (state.queueTab === "channel") return state.channelItems;
+    if (state.queueTab === "history") return state.watchHistory;
+    return state.items;
+  }
+
+  function updateFilterButtons() {
+    var list = getActiveListForFilter();
+    var cAll = list.length;
+    var cUnplayed = 0;
+    var cFav = 0;
+    var cArchived = 0;
+    for (var i = 0; i < list.length; i++) {
+      var m = getVideoMeta(list[i].id);
+      if (m.fav) cFav++;
+      if (m.archived) cArchived++;
+      if (!m.played && !m.archived) cUnplayed++;
+    }
+    el("cnt-all").textContent = "" + cAll;
+    el("cnt-unplayed").textContent = "" + cUnplayed;
+    el("cnt-fav").textContent = "" + cFav;
+    el("cnt-archived").textContent = "" + cArchived;
+
+    el("filter-all").className = "filter-btn" + (state.queueFilter === "all" ? " active" : "");
+    el("filter-unplayed").className = "filter-btn" + (state.queueFilter === "unplayed" ? " active" : "");
+    el("filter-fav").className = "filter-btn" + (state.queueFilter === "fav" ? " active" : "");
+    el("filter-archived").className = "filter-btn" + (state.queueFilter === "archived" ? " active" : "");
+  }
+
+  function svgStar() {
+    return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>';
+  }
+
+  function svgCheck() {
+    return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+  }
+
+  function svgArchive() {
+    return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="2" y="4" width="20" height="5" rx="1"></rect><path d="M4 9v10a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V9"></path><line x1="10" y1="13" x2="14" y2="13"></line></svg>';
+  }
+
+  function updateNowActionIcons() {
+    var hasItem = (state.currentIndex >= 0 && state.currentIndex < state.items.length);
+    var favBtn = el("now-fav");
+    var playedBtn = el("now-played");
+    var archBtn = el("now-archive");
+    favBtn.disabled = !hasItem;
+    playedBtn.disabled = !hasItem;
+    archBtn.disabled = !hasItem;
+    if (!hasItem) {
+      favBtn.className = "icon-btn";
+      playedBtn.className = "icon-btn";
+      archBtn.className = "icon-btn";
+      return;
+    }
+    var m = getVideoMeta(state.items[state.currentIndex].id);
+    favBtn.className = "icon-btn" + (m.fav ? " fav-on" : "");
+    playedBtn.className = "icon-btn" + (m.played ? " played-on" : "");
+    archBtn.className = "icon-btn" + (m.archived ? " archived-on" : "");
   }
 
   function getQueryParam(name) {
@@ -167,6 +413,9 @@
   function bootstrap() {
     loadPrefs();
     loadSavedPlaylists();
+    loadFavChannels();
+    loadWatchHistory(false);
+    loadVideoMeta();
 
     xhrJSON("GET", "/api/config", null, function (err, cfg) {
       if (cfg && cfg.target_height) {
@@ -180,9 +429,10 @@
 
       var urlChannel = trim(getQueryParam("channel"));
       if (urlChannel) {
-        el("playlist-input").value = urlChannel;
+        var urlChName = trim(getQueryParam("name")) || urlChannel;
+        el("playlist-input").value = urlChName;
         state.queueTab = "channel";
-        loadChannel(urlChannel, false, true);
+        loadChannel(urlChannel, false, true, urlChName);
         return;
       }
 
@@ -236,17 +486,21 @@
     });
   }
 
-  function loadChannel(rawQuery, forceRefresh, setAsActive) {
+  function loadChannel(rawQuery, forceRefresh, setAsActive, displayName) {
     var qStr = trim(rawQuery);
     if (!qStr) {
       showToast("Enter a channel name, @handle, or URL", true);
       return;
     }
+    var shownLabel = trim(displayName || "");
     state.queueTab = "channel";
     state.channelQuery = qStr;
-    el("queue-title").textContent = "Channel";
+    if (shownLabel) {
+      el("playlist-input").value = shownLabel;
+    }
+    el("queue-title").textContent = shownLabel || "Channel";
     el("queue-subtitle").textContent = "Searching channel...";
-    el("queue-list").innerHTML = '<div class="empty-list">Loading videos for "' + esc(qStr) + '"...</div>';
+    el("queue-list").innerHTML = '<div class="empty-list">Loading videos for "' + esc(shownLabel || qStr) + '"...</div>';
     renderQueueTabsOnly();
 
     var api = "/api/channel?q=" + encodeURIComponent(qStr) + (forceRefresh ? "&refresh=1" : "");
@@ -263,7 +517,8 @@
         state.playlist = data;
         state.items = state.channelItems;
         state.currentIndex = -1;
-        el("playlist-input").value = data.url || qStr;
+        var inputVal = shownLabel || data.title || qStr;
+        el("playlist-input").value = inputVal;
         storageSet("ytlite_last_playlist", data.url || qStr);
         if (state.items.length) {
           state.currentIndex = 0;
@@ -371,13 +626,17 @@
     var streamUrl = buildStreamUrl(item);
 
     el("video-empty").className = "hidden";
+    state.lastHistoryId = "";
     video.pause();
     video.setAttribute("src", streamUrl);
     video.setAttribute("poster", item.thumbnail);
     try { video.load(); } catch (e) {}
+    applyPlaybackRate();
 
     if (startPlaying) {
       clientLog("play id=" + item.id + " idx=" + idx + " mode=" + state.streamMode);
+      state.lastHistoryId = item.id;
+      recordWatchHistory(item, undefined, true);
       try {
         var p = video.play();
         if (p && typeof p.catch === "function") {
@@ -416,16 +675,37 @@
     if (!manual && state.repeat === "one") {
       return state.currentIndex;
     }
-    if (state.shuffle && state.items.length > 1) {
-      var next = state.currentIndex;
-      while (next === state.currentIndex) {
-        next = Math.floor(Math.random() * state.items.length);
+    var candidates = [];
+    for (var i = 0; i < state.items.length; i++) {
+      var m = getVideoMeta(state.items[i].id);
+      if (state.queueFilter === "archived") {
+        if (m.archived) candidates.push(i);
+      } else if (state.queueFilter === "fav") {
+        if (m.fav && !m.archived) candidates.push(i);
+      } else if (state.queueFilter === "unplayed") {
+        if (!m.played && !m.archived) candidates.push(i);
+      } else {
+        if (!m.archived) candidates.push(i);
       }
-      return next;
     }
-    var n = state.currentIndex + 1;
-    if (n < state.items.length) return n;
-    if (state.repeat === "all") return 0;
+    if (!candidates.length) {
+      var fallback = state.currentIndex + 1;
+      if (fallback < state.items.length) return fallback;
+      return state.repeat === "all" ? 0 : -1;
+    }
+    if (state.shuffle && candidates.length > 1) {
+      var pick = state.currentIndex;
+      var guard = 0;
+      while (pick === state.currentIndex && guard < 12) {
+        pick = candidates[Math.floor(Math.random() * candidates.length)];
+        guard++;
+      }
+      return pick;
+    }
+    for (var j = 0; j < candidates.length; j++) {
+      if (candidates[j] > state.currentIndex) return candidates[j];
+    }
+    if (state.repeat === "all") return candidates[0];
     return -1;
   }
 
@@ -455,6 +735,7 @@
       el("now-title").textContent = "Nothing Selected";
       el("now-channel").textContent = "";
       el("now-channel").href = "#";
+      el("now-date").textContent = "";
       el("now-pos").textContent = "";
       el("yt-link").className = "ctrl-btn link-btn hidden";
       el("video-empty").className = "";
@@ -463,12 +744,14 @@
     var item = state.items[state.currentIndex];
     el("now-title").textContent = item.title;
     var chName = item.channel || "";
-    var chQuery = item.channel_id || chName;
     el("now-channel").textContent = chName ? (chName + " ↗") : "";
-    el("now-channel").href = chQuery ? ("/?channel=" + encodeURIComponent(chQuery)) : "#";
+    el("now-channel").href = buildChannelHref(item);
+    var pub = formatPublishedDate(item);
+    el("now-date").textContent = pub ? ("Published " + pub) : "";
     el("now-pos").textContent = "Video " + (state.currentIndex + 1) + " of " + state.items.length;
     el("yt-link").href = item.youtube_url || "#";
     el("yt-link").className = "ctrl-btn link-btn";
+    updateNowActionIcons();
   }
 
   function updateControlStates() {
@@ -491,18 +774,175 @@
     var isRemux = state.streamMode === "remux";
     el("btn-mode").className = "ctrl-btn toggle" + (isRemux ? " on" : "");
     el("btn-mode").textContent = isRemux ? ("Mode: Remux (" + state.targetHeight + "p)") : "Mode: Direct (360p)";
+
+    var speedIds = ["speed-075", "speed-100", "speed-125", "speed-150", "speed-200"];
+    for (var s = 0; s < speedIds.length; s++) {
+      var sb = el(speedIds[s]);
+      if (sb) {
+        var sr = parseFloat(sb.getAttribute("data-rate"));
+        sb.className = "ctrl-btn speed-btn" + (sr === state.playbackRate ? " active" : "");
+      }
+    }
+    updateNowActionIcons();
+  }
+
+  function buildQueueRow(item, idx, isCurr, onPlay) {
+    var m = getVideoMeta(item.id);
+    var row = document.createElement("div");
+    row.className = "queue-item" + (isCurr ? " playing" : "") + (m.archived ? " is-archived" : "");
+    var dur = formatDuration(item.duration);
+    var chName = item.channel || "";
+    var chHref = buildChannelHref(item);
+    var pub = formatPublishedDate(item);
+
+    row.innerHTML =
+      '<div class="queue-thumb-wrap">' +
+        '<img src="' + esc(item.thumbnail) + '" alt="">' +
+        (dur ? ('<span class="queue-dur">' + esc(dur) + '</span>') : '') +
+      '</div>' +
+      '<div class="queue-item-title">' + esc((idx + 1) + ". " + item.title) + '</div>';
+
+    var sub = document.createElement("div");
+    sub.className = "queue-item-sub";
+    if (chName) {
+      var chLink = document.createElement("a");
+      chLink.className = "queue-ch-link";
+      chLink.href = chHref;
+      chLink.target = "_blank";
+      chLink.rel = "noopener";
+      chLink.title = "Open all videos from " + chName + " in a new tab";
+      chLink.textContent = chName;
+      chLink.onclick = function (ev) {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+      };
+      sub.appendChild(chLink);
+    }
+    if (pub) {
+      var dateSpan = document.createElement("span");
+      dateSpan.className = "queue-pub-date";
+      dateSpan.textContent = (chName ? " · " : "") + pub;
+      sub.appendChild(dateSpan);
+    }
+    row.appendChild(sub);
+
+    var actions = document.createElement("div");
+    actions.className = "item-actions";
+
+    var favBtn = document.createElement("button");
+    favBtn.type = "button";
+    favBtn.className = "item-act-btn" + (m.fav ? " fav-on" : "");
+    favBtn.title = m.fav ? "Remove favorite" : "Favorite";
+    favBtn.innerHTML = svgStar();
+    favBtn.onclick = function (ev) {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      updateVideoMeta(item.id, { fav: !getVideoMeta(item.id).fav });
+    };
+
+    var playedBtn = document.createElement("button");
+    playedBtn.type = "button";
+    playedBtn.className = "item-act-btn" + (m.played ? " played-on" : "");
+    playedBtn.title = m.played ? "Mark unplayed" : "Mark played";
+    playedBtn.innerHTML = svgCheck();
+    playedBtn.onclick = function (ev) {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      updateVideoMeta(item.id, { played: !getVideoMeta(item.id).played });
+    };
+
+    var archBtn = document.createElement("button");
+    archBtn.type = "button";
+    archBtn.className = "item-act-btn" + (m.archived ? " archived-on" : "");
+    archBtn.title = m.archived ? "Unarchive" : "Archive";
+    archBtn.innerHTML = svgArchive();
+    archBtn.onclick = function (ev) {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      updateVideoMeta(item.id, { archived: !getVideoMeta(item.id).archived });
+    };
+
+    actions.appendChild(favBtn);
+    actions.appendChild(playedBtn);
+    actions.appendChild(archBtn);
+    row.appendChild(actions);
+
+    row.onclick = onPlay;
+    return row;
   }
 
   function renderQueueTabsOnly() {
     el("tab-upcoming").className = "tab-btn" + (state.queueTab === "upcoming" ? " active" : "");
     el("tab-all").className = "tab-btn" + (state.queueTab === "all" ? " active" : "");
     el("tab-channel").className = "tab-btn" + (state.queueTab === "channel" ? " active" : "");
+    var hBtn = el("history-btn");
+    if (hBtn) hBtn.className = "top-btn" + (state.queueTab === "history" ? " active" : "");
+    var cBtn = el("history-clear-btn");
+    if (cBtn) cBtn.className = "filter-clear-btn" + ((state.queueTab === "history" && state.watchHistory.length) ? "" : " hidden");
   }
 
   function renderQueue() {
     var listEl = el("queue-list");
     listEl.innerHTML = "";
     renderQueueTabsOnly();
+    updateFilterButtons();
+
+    if (state.queueTab === "history") {
+      if (!state.watchHistory.length) {
+        el("queue-title").textContent = "Watch History";
+        el("queue-subtitle").textContent = "Nothing watched yet";
+        listEl.innerHTML = '<div class="empty-list">Videos you play will appear here so you can quickly review or replay them.</div>';
+        return;
+      }
+      var hShown = 0;
+      var currHistId = (state.currentIndex >= 0 && state.currentIndex < state.items.length) ? state.items[state.currentIndex].id : "";
+      for (var h = 0; h < state.watchHistory.length; h++) {
+        (function (item, idx) {
+          if (!itemMatchesFilter(item)) return;
+          hShown++;
+          var isCurr = currHistId && item.id === currHistId;
+          var row = buildQueueRow(item, idx, isCurr, function () {
+            state.playlist = { id: "history", kind: "history", title: "Watch History", url: "" };
+            state.items = state.watchHistory;
+            prepareVideo(idx, true);
+          });
+          var hMeta = document.createElement("div");
+          hMeta.className = "hist-meta";
+          var metaText = formatWatchedAt(item.watched_at);
+          if (item.play_count > 1) metaText += " · " + item.play_count + "x";
+          if (item.completed) metaText += " · Completed";
+          hMeta.textContent = metaText;
+          var actionsDiv = row.getElementsByTagName("div");
+          var lastActions = actionsDiv.length ? actionsDiv[actionsDiv.length - 1] : null;
+          if (lastActions && lastActions.className === "item-actions") {
+            var rmBtn = document.createElement("button");
+            rmBtn.type = "button";
+            rmBtn.className = "item-act-btn del-btn";
+            rmBtn.title = "Remove from history";
+            rmBtn.innerHTML = "&times;";
+            rmBtn.onclick = function (ev) {
+              if (ev && ev.stopPropagation) ev.stopPropagation();
+              xhrJSON("DELETE", "/api/watch-history/" + encodeURIComponent(item.id), null, function (err) {
+                if (err) { showToast("Remove failed", true); return; }
+                var next = [];
+                for (var k = 0; k < state.watchHistory.length; k++) {
+                  if (state.watchHistory[k].id !== item.id) next.push(state.watchHistory[k]);
+                }
+                state.watchHistory = next;
+                renderQueue();
+              });
+            };
+            lastActions.appendChild(rmBtn);
+            row.insertBefore(hMeta, lastActions);
+          } else {
+            row.appendChild(hMeta);
+          }
+          listEl.appendChild(row);
+        })(state.watchHistory[h], h);
+      }
+      el("queue-title").textContent = "Watch History (" + hShown + ")";
+      el("queue-subtitle").textContent = "Recently played videos";
+      if (hShown === 0) {
+        listEl.innerHTML = '<div class="empty-list">No history items match the selected filter.</div>';
+      }
+      return;
+    }
 
     if (state.queueTab === "channel") {
       if (!state.channelItems.length) {
@@ -512,31 +952,27 @@
         return;
       }
       var chTitle = state.channelData ? state.channelData.title : "Channel";
-      el("queue-title").textContent = chTitle + " (" + state.channelItems.length + ")";
-      el("queue-subtitle").textContent = "All channel videos";
+      var chShown = 0;
       var currId = (state.currentIndex >= 0 && state.currentIndex < state.items.length) ? state.items[state.currentIndex].id : "";
       for (var c = 0; c < state.channelItems.length; c++) {
         (function (item, idx) {
+          if (!itemMatchesFilter(item)) return;
+          chShown++;
           var isCurr = currId && item.id === currId;
-          var row = document.createElement("div");
-          row.className = "queue-item" + (isCurr ? " playing" : "");
-          var dur = formatDuration(item.duration);
-          row.innerHTML =
-            '<div class="queue-thumb-wrap">' +
-              '<img src="' + esc(item.thumbnail) + '" alt="">' +
-              (dur ? ('<span class="queue-dur">' + esc(dur) + '</span>') : '') +
-            '</div>' +
-            '<div class="queue-item-title">' + esc((idx + 1) + ". " + item.title) + '</div>' +
-            '<div class="queue-item-sub">' + esc(item.channel || "") + '</div>';
-          row.onclick = function () {
+          var row = buildQueueRow(item, idx, isCurr, function () {
             if (state.playlist !== state.channelData) {
               state.playlist = state.channelData;
               state.items = state.channelItems;
             }
             prepareVideo(idx, true);
-          };
+          });
           listEl.appendChild(row);
         })(state.channelItems[c], c);
+      }
+      el("queue-title").textContent = chTitle + " (" + chShown + ")";
+      el("queue-subtitle").textContent = "All channel videos";
+      if (chShown === 0) {
+        listEl.innerHTML = '<div class="empty-list">No videos match the selected filter.</div>';
       }
       return;
     }
@@ -549,46 +985,39 @@
     }
 
     var plTitle = state.playlist ? state.playlist.title : "Playlist";
-    var startIdx = 0;
+    var startIdx = (state.queueTab === "upcoming" && state.currentIndex >= 0) ? (state.currentIndex + 1) : 0;
+    var shown = 0;
+    for (var i = startIdx; i < state.items.length; i++) {
+      (function (item, idx) {
+        if (!itemMatchesFilter(item)) return;
+        shown++;
+        var isCurr = idx === state.currentIndex;
+        var row = buildQueueRow(item, idx, isCurr, function () {
+          // Synchronous inside click handler for iOS 9/10 Safari autoplay policy
+          prepareVideo(idx, true);
+        });
+        listEl.appendChild(row);
+      })(state.items[i], i);
+    }
+
     if (state.queueTab === "upcoming" && state.currentIndex >= 0) {
-      // Show current video first? No: show strictly upcoming items (currentIndex + 1 ... end)
-      startIdx = state.currentIndex + 1;
-      el("queue-title").textContent = "Up Next (" + Math.max(0, state.items.length - startIdx) + ")";
+      el("queue-title").textContent = "Up Next (" + shown + ")";
     } else {
-      el("queue-title").textContent = plTitle + " (" + state.items.length + ")";
+      el("queue-title").textContent = plTitle + " (" + shown + ")";
     }
     el("queue-subtitle").textContent = plTitle;
 
-    if (state.queueTab === "upcoming" && startIdx >= state.items.length) {
+    if (shown === 0) {
       var doneBox = document.createElement("div");
       doneBox.className = "empty-list";
-      doneBox.textContent = state.repeat === "all"
-        ? "Last video playing — Repeat All will loop back to #1."
-        : "Last video in this playlist. Switch to All to pick earlier videos.";
+      if (state.queueFilter !== "all") {
+        doneBox.textContent = "No videos match the selected filter.";
+      } else {
+        doneBox.textContent = state.repeat === "all"
+          ? "Last video playing — Repeat All will loop back to #1."
+          : "Last video in this playlist. Switch to All to pick earlier videos.";
+      }
       listEl.appendChild(doneBox);
-      return;
-    }
-
-    for (var i = startIdx; i < state.items.length; i++) {
-      (function (item, idx) {
-        var isCurr = idx === state.currentIndex;
-        var row = document.createElement("div");
-        row.className = "queue-item" + (isCurr ? " playing" : "");
-        var dur = formatDuration(item.duration);
-        row.innerHTML =
-          '<div class="queue-thumb-wrap">' +
-            '<img src="' + esc(item.thumbnail) + '" alt="">' +
-            (dur ? ('<span class="queue-dur">' + esc(dur) + '</span>') : '') +
-          '</div>' +
-          '<div class="queue-item-title">' + esc((idx + 1) + ". " + item.title) + '</div>' +
-          '<div class="queue-item-sub">' + esc(item.channel || "") + '</div>';
-
-        // Synchronous inside click handler for iOS 9/10 Safari autoplay policy
-        row.onclick = function () {
-          prepareVideo(idx, true);
-        };
-        listEl.appendChild(row);
-      })(state.items[i], i);
     }
   }
 
@@ -596,6 +1025,15 @@
   function bindEvents() {
     el("load-btn").onclick = function () {
       loadInput(el("playlist-input").value, false);
+    };
+    el("fav-channel-select").onchange = function () {
+      var sel = el("fav-channel-select");
+      var q = sel.value;
+      if (!q) return;
+      var opt = sel.options[sel.selectedIndex];
+      var name = (opt && opt.getAttribute("data-name")) ? opt.getAttribute("data-name") : (opt ? opt.textContent : q);
+      el("playlist-input").value = name;
+      loadChannel(q, false, true, name);
     };
     el("playlist-input").onkeydown = function (ev) {
       var code = ev.keyCode || ev.which;
@@ -605,6 +1043,26 @@
     };
     el("save-btn").onclick = saveCurrentPlaylist;
     el("saved-btn").onclick = openSavedModal;
+    el("history-btn").onclick = function () {
+      if (state.queueTab === "history") {
+        state.queueTab = "upcoming";
+        renderQueue();
+      } else {
+        state.queueTab = "history";
+        loadWatchHistory(true);
+        renderQueue();
+      }
+    };
+    el("history-clear-btn").onclick = function () {
+      if (!state.watchHistory.length) return;
+      if (!window.confirm("Clear all watch history?")) return;
+      xhrJSON("DELETE", "/api/watch-history", null, function (err) {
+        if (err) { showToast("Clear failed", true); return; }
+        state.watchHistory = [];
+        renderQueue();
+        showToast("Watch history cleared");
+      });
+    };
     el("refresh-btn").onclick = function () {
       if (state.queueTab === "channel" && (state.channelQuery || (state.channelData && state.channelData.url))) {
         loadChannel(state.channelQuery || state.channelData.url, true, state.playlist === state.channelData);
@@ -718,8 +1176,70 @@
       renderQueue();
     };
 
+    // Speed buttons
+    var speedIds = ["speed-075", "speed-100", "speed-125", "speed-150", "speed-200"];
+    for (var sp = 0; sp < speedIds.length; sp++) {
+      (function (btn) {
+        if (!btn) return;
+        btn.onclick = function () {
+          var rate = parseFloat(btn.getAttribute("data-rate")) || 1;
+          state.playbackRate = rate;
+          storageSet("ytlite_playback_rate", String(rate));
+          applyPlaybackRate();
+          updateControlStates();
+          showToast("Speed: " + rate + "x");
+        };
+      })(el(speedIds[sp]));
+    }
+
+    // Current video meta action buttons
+    el("now-fav").onclick = function () {
+      if (state.currentIndex < 0 || state.currentIndex >= state.items.length) return;
+      var vid = state.items[state.currentIndex].id;
+      updateVideoMeta(vid, { fav: !getVideoMeta(vid).fav });
+    };
+    el("now-played").onclick = function () {
+      if (state.currentIndex < 0 || state.currentIndex >= state.items.length) return;
+      var vid = state.items[state.currentIndex].id;
+      updateVideoMeta(vid, { played: !getVideoMeta(vid).played });
+    };
+    el("now-archive").onclick = function () {
+      if (state.currentIndex < 0 || state.currentIndex >= state.items.length) return;
+      var vid = state.items[state.currentIndex].id;
+      updateVideoMeta(vid, { archived: !getVideoMeta(vid).archived });
+    };
+
+    // Icon-only queue filter buttons
+    var filterMap = [
+      ["filter-all", "all"],
+      ["filter-unplayed", "unplayed"],
+      ["filter-fav", "fav"],
+      ["filter-archived", "archived"]
+    ];
+    for (var f = 0; f < filterMap.length; f++) {
+      (function (btnId, filterName) {
+        el(btnId).onclick = function () {
+          state.queueFilter = filterName;
+          storageSet("ytlite_queue_filter", filterName);
+          renderQueue();
+        };
+      })(filterMap[f][0], filterMap[f][1]);
+    }
+
     // HTML5 Video events
-    video.addEventListener("play", updateControlStates);
+    video.addEventListener("loadedmetadata", applyPlaybackRate);
+    video.addEventListener("canplay", applyPlaybackRate);
+    video.addEventListener("play", function () {
+      applyPlaybackRate();
+      if (state.currentIndex >= 0 && state.currentIndex < state.items.length) {
+        var playingItem = state.items[state.currentIndex];
+        if (state.lastHistoryId !== playingItem.id) {
+          state.lastHistoryId = playingItem.id;
+          recordWatchHistory(playingItem, undefined, true);
+        }
+      }
+      updateControlStates();
+    });
     video.addEventListener("pause", updateControlStates);
     video.addEventListener("webkitbeginfullscreen", function () {
       el("btn-fullscreen").innerHTML = "&#x26F6; Exit Fullscreen";
@@ -735,6 +1255,13 @@
     });
     video.addEventListener("ended", function () {
       clientLog("ended idx=" + state.currentIndex + " autoplay=" + state.autoPlay);
+      if (state.currentIndex >= 0 && state.currentIndex < state.items.length) {
+        var finishedItem = state.items[state.currentIndex];
+        recordWatchHistory(finishedItem, true, false);
+        if (!getVideoMeta(finishedItem.id).played) {
+          updateVideoMeta(finishedItem.id, { played: true });
+        }
+      }
       if (state.autoPlay || state.repeat === "one") {
         playNext(false);
       } else {

@@ -74,9 +74,25 @@ html, body {
 #url-wrap {
   display: inline-block;
   vertical-align: middle;
-  width: 340px;
-  max-width: 44%;
-  margin-right: 6px;
+  width: 260px;
+  max-width: 32%;
+  margin-right: 5px;
+}
+
+.top-select {
+  display: inline-block;
+  vertical-align: middle;
+  height: 34px;
+  max-width: 145px;
+  padding: 0 8px;
+  margin-right: 5px;
+  border-radius: 7px;
+  border: 1px solid #303848;
+  background-color: #232936;
+  color: #f5c451;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 #playlist-input {
@@ -109,6 +125,12 @@ html, body {
 .top-btn.primary {
   background-color: #e52d27;
   border-color: #e52d27;
+  color: #ffffff;
+}
+
+.top-btn.active {
+  background-color: #25344f;
+  border-color: #4a76c9;
   color: #ffffff;
 }
 
@@ -233,6 +255,11 @@ html, body {
   text-decoration: underline;
 }
 
+#now-date {
+  margin-left: 10px;
+  color: #8b94a8;
+}
+
 #now-pos {
   margin-left: 10px;
   color: #6b768c;
@@ -274,6 +301,90 @@ html, body {
 .ctrl-btn:disabled {
   opacity: 0.4;
   cursor: default;
+}
+
+#speed-row {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid #252c3b;
+}
+
+.row-label {
+  display: inline-block;
+  vertical-align: middle;
+  font-size: 11px;
+  font-weight: 600;
+  color: #8b94a8;
+  margin-right: 6px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+
+.speed-btn {
+  height: 30px;
+  line-height: 28px;
+  padding: 0 9px;
+  margin: 0 4px 4px 0;
+  font-size: 12px;
+}
+
+.speed-btn.active {
+  background-color: #e52d27;
+  border-color: #e52d27;
+  color: #ffffff;
+}
+
+#now-actions {
+  display: inline-block;
+  vertical-align: middle;
+  margin-left: 8px;
+}
+
+.icon-btn {
+  display: inline-block;
+  vertical-align: middle;
+  width: 30px;
+  height: 30px;
+  line-height: 1;
+  padding: 0;
+  margin: 0 4px 4px 0;
+  border-radius: 7px;
+  border: 1px solid #323b4d;
+  background-color: #232a38;
+  color: #9ba5b8;
+  cursor: pointer;
+  text-align: center;
+}
+
+.icon-btn svg {
+  vertical-align: middle;
+}
+
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.icon-btn.fav-on {
+  background-color: #3b2f12;
+  border-color: #c69026;
+  color: #f5c451;
+}
+
+.icon-btn.fav-on svg {
+  fill: #f5c451;
+}
+
+.icon-btn.played-on {
+  background-color: #1d3c2b;
+  border-color: #2f855a;
+  color: #7ee7a8;
+}
+
+.icon-btn.archived-on {
+  background-color: #3b1e22;
+  border-color: #a6343d;
+  color: #ff9c97;
 }
 
 /* Right Side: Upcoming Playlist Queue */
@@ -343,9 +454,106 @@ html, body {
   color: #ffffff;
 }
 
+#queue-filters {
+  height: 38px;
+  padding: 5px 10px;
+  background-color: #151922;
+  border-bottom: 1px solid #262d3b;
+  white-space: nowrap;
+}
+
+.filter-btn {
+  display: inline-block;
+  vertical-align: middle;
+  height: 27px;
+  line-height: 25px;
+  padding: 0 9px;
+  margin-right: 6px;
+  border-radius: 6px;
+  border: 1px solid #2b3344;
+  background-color: #1c2230;
+  color: #9ba5b8;
+  cursor: pointer;
+}
+
+.filter-btn svg {
+  vertical-align: middle;
+  margin-right: 4px;
+}
+
+.filter-cnt {
+  font-size: 11px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+
+.filter-btn.active {
+  background-color: #25344f;
+  border-color: #4a76c9;
+  color: #ffffff;
+}
+
+#filter-fav.active {
+  background-color: #3b2f12;
+  border-color: #c69026;
+  color: #f5c451;
+}
+
+#filter-unplayed.active {
+  background-color: #1d3c2b;
+  border-color: #2f855a;
+  color: #7ee7a8;
+}
+
+#filter-archived.active {
+  background-color: #3b1e22;
+  border-color: #a6343d;
+  color: #ff9c97;
+}
+
+.filter-clear-btn {
+  float: right;
+  height: 27px;
+  line-height: 25px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid #593036;
+  background-color: #361c20;
+  color: #ff9c97;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.hist-meta {
+  font-size: 10px;
+  color: #7d96c4;
+  margin-top: 2px;
+}
+
+.hist-badge {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background-color: #222c40;
+  color: #a7b8d6;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.item-act-btn.del-btn {
+  color: #c97d7d;
+}
+
+.item-act-btn.del-btn:active {
+  background-color: #4f1d22;
+  color: #ff9c97;
+}
+
 #queue-list {
   position: absolute;
-  top: 60px;
+  top: 98px;
   right: 0;
   bottom: 0;
   left: 0;
@@ -359,6 +567,56 @@ html, body {
   padding: 8px 10px 8px 122px;
   border-bottom: 1px solid #1f2532;
   cursor: pointer;
+}
+
+.queue-item.is-archived {
+  opacity: 0.65;
+}
+
+.item-actions {
+  margin-top: 5px;
+}
+
+.item-act-btn {
+  display: inline-block;
+  vertical-align: middle;
+  width: 26px;
+  height: 22px;
+  line-height: 1;
+  padding: 0;
+  margin-right: 5px;
+  border-radius: 5px;
+  border: 1px solid #2a3242;
+  background-color: #1b212d;
+  color: #7a8499;
+  cursor: pointer;
+  text-align: center;
+}
+
+.item-act-btn svg {
+  vertical-align: middle;
+}
+
+.item-act-btn.fav-on {
+  background-color: #3b2f12;
+  border-color: #c69026;
+  color: #f5c451;
+}
+
+.item-act-btn.fav-on svg {
+  fill: #f5c451;
+}
+
+.item-act-btn.played-on {
+  background-color: #1d3c2b;
+  border-color: #2f855a;
+  color: #7ee7a8;
+}
+
+.item-act-btn.archived-on {
+  background-color: #3b1e22;
+  border-color: #a6343d;
+  color: #ff9c97;
 }
 
 .queue-item:active {
@@ -421,6 +679,21 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.queue-ch-link {
+  color: #9eb4d9;
+  text-decoration: none;
+}
+
+.queue-ch-link:hover,
+.queue-ch-link:active {
+  color: #ffffff;
+  text-decoration: underline;
+}
+
+.queue-pub-date {
+  color: #6d778d;
 }
 
 .empty-list {
@@ -555,12 +828,21 @@ html, body {
 
 /* Portrait iPad / Phone: stack video top, upcoming list below */
 @media (max-width: 820px) {
+  #topbar {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
   #brand-name {
     display: none;
   }
   #url-wrap {
-    width: 150px;
-    max-width: 40%;
+    width: 120px;
+    max-width: 28%;
+  }
+  .top-select {
+    max-width: 96px;
+    padding: 0 4px;
+    font-size: 11px;
   }
   #player-pane {
     position: relative;

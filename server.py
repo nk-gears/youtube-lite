@@ -28,6 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LISTEN_HOST = os.environ.get("LISTEN_HOST", "0.0.0.0")
@@ -54,6 +55,10 @@ REMUX_TIMEOUT = int(os.environ.get("REMUX_TIMEOUT", "180"))
 MAX_CONCURRENT_YTDLP = max(1, int(os.environ.get("MAX_CONCURRENT_YTDLP", "1")))
 CHUNK_SIZE = 65536
 PLAYLISTS_FILE = os.path.join(DATA_DIR, "playlists.json")
+VIDEO_META_FILE = os.path.join(DATA_DIR, "video_meta.json")
+FAV_CHANNELS_FILE = os.environ.get("FAV_CHANNELS_FILE", os.path.join(DATA_DIR, "fav_channels.json"))
+WATCH_HISTORY_FILE = os.path.join(DATA_DIR, "watch_history.json")
+MAX_WATCH_HISTORY = max(10, int(os.environ.get("MAX_WATCH_HISTORY", "150")))
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,64}$")
@@ -64,6 +69,9 @@ RANGE_RE = re.compile(r"^\s*bytes=(\d*)-(\d*)\s*$", re.IGNORECASE)
 
 _cache_lock = threading.Lock()
 _playlists_lock = threading.Lock()
+_meta_lock = threading.Lock()
+_fav_channels_lock = threading.Lock()
+_history_lock = threading.Lock()
 _video_locks_guard = threading.Lock()
 _video_locks = {}      # video_id -> threading.Lock()
 _ytdlp_sem = threading.Semaphore(MAX_CONCURRENT_YTDLP)
@@ -386,6 +394,102 @@ def save_saved_playlists(items):
         os.replace(tmp, PLAYLISTS_FILE)
 
 
+def load_video_meta():
+    with _meta_lock:
+        if not os.path.exists(VIDEO_META_FILE):
+            return {}
+        try:
+            with open(VIDEO_META_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+
+def save_video_meta(meta):
+    with _meta_lock:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = VIDEO_META_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, VIDEO_META_FILE)
+
+
+def load_fav_channels():
+    with _fav_channels_lock:
+        if not os.path.exists(FAV_CHANNELS_FILE):
+            return []
+        try:
+            with open(FAV_CHANNELS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if not isinstance(data, list):
+                    return []
+                out = []
+                for entry in data:
+                    if not isinstance(entry, dict):
+                        continue
+                    name = str(entry.get("name") or "").strip()
+                    query = str(entry.get("query") or entry.get("url") or entry.get("id") or name).strip()
+                    cid = str(entry.get("id") or query).strip()
+                    if name and query:
+                        out.append({"id": cid, "name": name, "query": query})
+                return out
+        except Exception:
+            return []
+
+
+def save_fav_channels(items):
+    with _fav_channels_lock:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = FAV_CHANNELS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(items, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, FAV_CHANNELS_FILE)
+
+
+def load_watch_history():
+    with _history_lock:
+        if not os.path.exists(WATCH_HISTORY_FILE):
+            return []
+        try:
+            with open(WATCH_HISTORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+
+def save_watch_history(items):
+    with _history_lock:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = WATCH_HISTORY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(items[:MAX_WATCH_HISTORY], f, indent=2, ensure_ascii=False)
+        os.replace(tmp, WATCH_HISTORY_FILE)
+
+
+def _extract_published_info(entry):
+    """Return (unix_ts_int_or_0, 'YYYY-MM-DD' or '') from a yt-dlp flat-playlist entry."""
+    for key in ("upload_date", "release_date"):
+        val = str(entry.get(key) or "").strip()
+        if len(val) == 8 and val.isdigit():
+            try:
+                dt = datetime(int(val[0:4]), int(val[4:6]), int(val[6:8]), tzinfo=timezone.utc)
+                return int(dt.timestamp()), "%s-%s-%s" % (val[0:4], val[4:6], val[6:8])
+            except ValueError:
+                pass
+    for key in ("timestamp", "release_timestamp"):
+        ts = entry.get(key)
+        if isinstance(ts, (int, float)) and ts > 0:
+            try:
+                ts_int = int(ts)
+                dt = datetime.fromtimestamp(ts_int, tz=timezone.utc)
+                return ts_int, dt.strftime("%Y-%m-%d")
+            except (ValueError, OSError, OverflowError):
+                pass
+    return 0, ""
+
+
 def fetch_playlist_via_ytdlp(canonical_url, pl_id, force_refresh=False):
     now = time.time()
     if not force_refresh:
@@ -397,6 +501,7 @@ def fetch_playlist_via_ytdlp(canonical_url, pl_id, force_refresh=False):
     cmd = _ytdlp_base_args() + [
         "--flat-playlist",
         "--dump-single-json",
+        "--extractor-args", "youtubetab:approximate_date",
         "--playlist-end", str(MAX_PLAYLIST_ITEMS),
         canonical_url,
     ]
@@ -424,12 +529,15 @@ def fetch_playlist_via_ytdlp(canonical_url, pl_id, force_refresh=False):
         channel_id = str(entry.get("channel_id") or "").strip()
         duration = entry.get("duration")
         dur_sec = int(duration) if isinstance(duration, (int, float)) and duration > 0 else 0
+        pub_ts, pub_date = _extract_published_info(entry)
         items.append({
             "id": vid,
             "title": title,
             "channel": channel,
             "channel_id": channel_id if CHANNEL_ID_RE.match(channel_id) else "",
             "duration": dur_sec,
+            "published_ts": pub_ts,
+            "published_date": pub_date,
             "thumbnail": "/thumb/" + vid + ".jpg",
             "stream_url": "/stream/" + vid + ".mp4",
             "youtube_url": "https://www.youtube.com/watch?v=" + vid + "&list=" + pl_id,
@@ -470,6 +578,7 @@ def fetch_channel_via_ytdlp(raw_query, force_refresh=False):
     cmd = _ytdlp_base_args() + [
         "--flat-playlist",
         "--dump-single-json",
+        "--extractor-args", "youtubetab:approximate_date",
         "--playlist-end", str(MAX_PLAYLIST_ITEMS),
         videos_url,
     ]
@@ -505,12 +614,15 @@ def fetch_channel_via_ytdlp(raw_query, force_refresh=False):
         entry_cid = str(entry.get("channel_id") or ch_id or "").strip()
         duration = entry.get("duration")
         dur_sec = int(duration) if isinstance(duration, (int, float)) and duration > 0 else 0
+        pub_ts, pub_date = _extract_published_info(entry)
         items.append({
             "id": vid,
             "title": title,
             "channel": entry_ch,
             "channel_id": entry_cid if CHANNEL_ID_RE.match(entry_cid) else "",
             "duration": dur_sec,
+            "published_ts": pub_ts,
+            "published_date": pub_date,
             "thumbnail": "/thumb/" + vid + ".jpg",
             "stream_url": "/stream/" + vid + ".mp4",
             "youtube_url": "https://www.youtube.com/watch?v=" + vid,
@@ -694,6 +806,18 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
             self.handle_saved_playlists(path)
             return
 
+        if path == "/api/video-meta":
+            self.handle_video_meta()
+            return
+
+        if path == "/api/fav-channels" or path.startswith("/api/fav-channels/"):
+            self.handle_fav_channels(path)
+            return
+
+        if path == "/api/watch-history" or path.startswith("/api/watch-history/"):
+            self.handle_watch_history(path)
+            return
+
         if path.startswith("/thumb/"):
             self.proxy_thumbnail(path[len("/thumb/"):], is_head=is_head)
             return
@@ -795,6 +919,161 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
                 return
             save_saved_playlists(next_items)
             self.send_json(200, {"deleted": pl_id})
+            return
+
+        self.send_json(405, {"error": "Method not allowed"})
+
+    def handle_video_meta(self):
+        if self.command == "GET":
+            self.send_json(200, {"items": load_video_meta()})
+            return
+        if self.command == "POST":
+            raw = self.read_request_body() or b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self.send_json(400, {"error": "Invalid JSON"})
+                return
+            vid = str(body.get("id") or "").strip()
+            if not VIDEO_ID_RE.match(vid):
+                self.send_json(400, {"error": "Invalid video ID"})
+                return
+            meta = load_video_meta()
+            curr = meta.get(vid)
+            if not isinstance(curr, dict):
+                curr = {"fav": False, "archived": False, "played": False}
+            entry = {
+                "fav": bool(body["fav"]) if "fav" in body else bool(curr.get("fav")),
+                "archived": bool(body["archived"]) if "archived" in body else bool(curr.get("archived")),
+                "played": bool(body["played"]) if "played" in body else bool(curr.get("played")),
+                "updated_at": int(time.time() * 1000),
+            }
+            if entry["fav"] or entry["archived"] or entry["played"]:
+                meta[vid] = entry
+            else:
+                meta.pop(vid, None)
+            save_video_meta(meta)
+            self.send_json(200, {"id": vid, "meta": entry})
+            return
+        self.send_json(405, {"error": "Method not allowed"})
+
+    def handle_fav_channels(self, path):
+        parts = [p for p in path.split("/") if p]
+        items = load_fav_channels()
+
+        if len(parts) == 2:
+            if self.command == "GET":
+                self.send_json(200, {"items": items})
+                return
+            if self.command == "POST":
+                raw = self.read_request_body() or b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    self.send_json(400, {"error": "Invalid JSON"})
+                    return
+                name = str(body.get("name") or "").strip()
+                query = str(body.get("query") or body.get("url") or body.get("id") or name).strip()
+                if not name or not query:
+                    self.send_json(400, {"error": "Provide channel name and query"})
+                    return
+                cid = str(body.get("id") or query).strip()
+                for existing in items:
+                    if existing.get("id") == cid or existing.get("name", "").lower() == name.lower():
+                        existing["id"] = cid
+                        existing["name"] = name
+                        existing["query"] = query
+                        save_fav_channels(items)
+                        self.send_json(200, existing)
+                        return
+                entry = {"id": cid, "name": name, "query": query}
+                items.append(entry)
+                save_fav_channels(items)
+                self.send_json(201, entry)
+                return
+
+        if len(parts) == 3 and self.command == "DELETE":
+            cid = urllib.parse.unquote(parts[2])
+            next_items = [x for x in items if x.get("id") != cid]
+            if len(next_items) == len(items):
+                self.send_json(404, {"error": "Favorite channel not found"})
+                return
+            save_fav_channels(next_items)
+            self.send_json(200, {"deleted": cid})
+            return
+
+        self.send_json(405, {"error": "Method not allowed"})
+
+    def handle_watch_history(self, path):
+        parts = [p for p in path.split("/") if p]
+        items = load_watch_history()
+
+        if len(parts) == 2:
+            if self.command == "GET":
+                self.send_json(200, {"items": items})
+                return
+            if self.command == "DELETE":
+                save_watch_history([])
+                self.send_json(200, {"cleared": True})
+                return
+            if self.command == "POST":
+                raw = self.read_request_body() or b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    self.send_json(400, {"error": "Invalid JSON"})
+                    return
+                vid = str(body.get("id") or "").strip()
+                if not VIDEO_ID_RE.match(vid):
+                    self.send_json(400, {"error": "Invalid video ID"})
+                    return
+                now_ms = int(time.time() * 1000)
+                existing = None
+                remaining = []
+                for x in items:
+                    if x.get("id") == vid:
+                        existing = x
+                    else:
+                        remaining.append(x)
+                inc_play = bool(body.get("increment", True))
+                prev_count = int((existing or {}).get("play_count") or 0)
+                play_count = (prev_count + 1) if inc_play else max(1, prev_count)
+                ch_id = str(body.get("channel_id") or (existing or {}).get("channel_id") or "").strip()
+                if ch_id and not CHANNEL_ID_RE.match(ch_id):
+                    ch_id = ""
+                dur = body.get("duration")
+                dur_sec = int(dur) if isinstance(dur, (int, float)) and dur > 0 else int((existing or {}).get("duration") or 0)
+                pub_ts = body.get("published_ts")
+                pub_ts_int = int(pub_ts) if isinstance(pub_ts, (int, float)) and pub_ts > 0 else int((existing or {}).get("published_ts") or 0)
+                completed = bool(body["completed"]) if "completed" in body else bool((existing or {}).get("completed"))
+                entry = {
+                    "id": vid,
+                    "title": str(body.get("title") or (existing or {}).get("title") or vid).strip()[:200],
+                    "channel": str(body.get("channel") or (existing or {}).get("channel") or "").strip()[:120],
+                    "channel_id": ch_id,
+                    "duration": dur_sec,
+                    "published_ts": pub_ts_int,
+                    "published_date": str(body.get("published_date") or (existing or {}).get("published_date") or "").strip()[:10],
+                    "thumbnail": "/thumb/" + vid + ".jpg",
+                    "stream_url": "/stream/" + vid + ".mp4",
+                    "youtube_url": str(body.get("youtube_url") or (existing or {}).get("youtube_url") or ("https://www.youtube.com/watch?v=" + vid)).strip(),
+                    "watched_at": now_ms,
+                    "play_count": play_count,
+                    "completed": completed,
+                }
+                next_items = [entry] + remaining[:MAX_WATCH_HISTORY - 1]
+                save_watch_history(next_items)
+                self.send_json(200, {"item": entry})
+                return
+
+        if len(parts) == 3 and self.command == "DELETE":
+            vid = urllib.parse.unquote(parts[2])
+            next_items = [x for x in items if x.get("id") != vid]
+            if len(next_items) == len(items):
+                self.send_json(404, {"error": "History item not found"})
+                return
+            save_watch_history(next_items)
+            self.send_json(200, {"deleted": vid})
             return
 
         self.send_json(405, {"error": "Method not allowed"})

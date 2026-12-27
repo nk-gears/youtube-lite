@@ -1,0 +1,17 @@
+[
+  {
+    "id": "TED",
+    "name": "TED",
+    "query": "@TED"
+  },
+  {
+    "id": "NASA",
+    "name": "NASA",
+    "query": "@NASA"
+  },
+  {
+    "id": "BBCNews",
+    "name": "BBC News",
+    "query": "@BBCNews"
+  }
+]
