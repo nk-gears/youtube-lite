@@ -24,12 +24,16 @@ Features:
 ```text
 youtube-lite/
 ├── AGENTS.md                   # Agent guide, API contract, ES5 rules & verification
+├── README.md                   # Project overview, motivation & quick start
+├── CONTEXT.md                  # Handoff status & legacy iOS notes
+├── fav_channels.example.json   # Sample schema for server-side data/fav_channels.json
+├── .dockerignore               # Excludes data/, __pycache__/, *.md from build context
 ├── .gitignore                  # Ignores __pycache__/, data/, .DS_Store
 ├── server.py                   # Python 3 stdlib HTTP server + yt-dlp/ffmpeg 720p cache & 206 proxy
 ├── Dockerfile                  # python:3.12-alpine + ffmpeg + nodejs + yt-dlp[default]
 ├── docker-compose.yml          # Port 3691 deployment with persistent ./data volume (Raspberry Pi / Docker)
 └── public/
-    ├── index.html              # Home Screen meta tags, split-pane shell, ?v=1 cache-busters
+    ├── index.html              # Home Screen meta tags, split-pane shell, ?v=<n> cache-busters
     ├── styles.css              # iOS 9 Safari-safe CSS (no vars/grid/gap/aspect-ratio/backdrop-filter)
     ├── app.js                  # Strict ES5 client (XMLHttpRequest, HTML5 <video>)
     └── apple-touch-icon.png    # 180x180 Home Screen icon
@@ -65,7 +69,10 @@ Environment variables:
 | `MAX_PLAYLIST_ITEMS` | `200` | Maximum videos fetched per playlist (`--playlist-end`) |
 | `PLAYLIST_CACHE_TTL` | `900` | Playlist JSON cache TTL in seconds (15 min) |
 | `STREAM_CACHE_TTL` | `7200` | Resolved `googlevideo` stream URL cache TTL in seconds (2 hr) |
-| `DATA_DIR` | `./data` | Directory holding `playlists.json` and default `video_cache/` |
+| `FAV_CHANNELS_FILE` | `<DATA_DIR>/fav_channels.json` | Path to predefined favorite channels JSON (reloaded per request) |
+| `MAX_WATCH_HISTORY` | `150` | Maximum entries retained in `watch_history.json` |
+| `MAX_CLIPBOARD_LEN` | `16384` | Maximum character length stored in `clipboard.json` |
+| `DATA_DIR` | `./data` | Directory holding `playlists.json`, `video_meta.json`, `fav_channels.json`, `watch_history.json`, `clipboard.json`, and default `video_cache/` |
 | `DEBUG_LOGS` | unset | Set to `1` to enable verbose HTTP, cache, stream range, and non-error `/client-log` stdout logging (default is quiet to minimize SD-card wear) |
 
 ### Docker (e.g., Raspberry Pi / LAN server on port `3691`)
@@ -88,11 +95,11 @@ docker compose up -d --build
 | :--- | :--- | :--- |
 | `/health` | `GET` | Healthcheck → `{"ok": true, "stream_mode": "hd", "target_height": 720, "ffmpeg": true, "js_runtime": "...", ...}` |
 | `/api/config` | `GET` | Returns `default_playlist_url`, `max_playlist_items`, `stream_mode`, and `target_height` |
-| `/api/playlist?url=<url_or_id>[&refresh=1]` | `GET` | Fetches & caches a public YouTube playlist via `yt-dlp --flat-playlist --dump-single-json` |
-| `/api/channel?q=<name_handle_or_url>[&refresh=1]` | `GET` | Resolves a YouTube channel by name (`sp=EgIQAg==`), `@handle`, `UC...` ID, or URL and fetches its `/videos` list |
-| `/api/saved-playlists` | `GET`, `POST` | List or save a playlist bookmark (`{"url": "...", "title": "..."}`) |
-| `/api/saved-playlists/<id>` | `DELETE` | Delete a saved playlist bookmark |
-| `/api/video-meta` | `GET`, `POST` | Get or update per-video flags (`{"id": "...", "fav": bool, "archived": bool, "played": bool}`) stored in `data/video_meta.json` |
+| `/api/playlist?url=<url_or_id>[&refresh=1]` | `GET` | Fetches & caches a public YouTube playlist via `yt-dlp --flat-playlist --dump-single-json` with `youtubetab:approximate_date` (`published_ts`/`published_date`, `channel_id`) |
+| `/api/channel?q=<name_handle_or_url>[&refresh=1]` | `GET` | Resolves a YouTube channel by name (`sp=EgIQAg==`), `@handle`, `UC...` ID, or URL and fetches its `/videos` list with `youtubetab:approximate_date` |
+| `/api/saved-playlists` | `GET`, `POST` | List or save a playlist or channel bookmark (`{"url": "...", "title": "..."}`) |
+| `/api/saved-playlists/<id>` | `DELETE` | Delete a saved playlist/channel bookmark |
+| `/api/video-meta` | `GET`, `POST` | Get or update per-video flags (`fav`, `archived`, `played`) and optional metadata snapshots (`title`, `channel`, `channel_id`, `duration`, `published_ts`, `published_date`, `youtube_url`) stored in `data/video_meta.json` |
 | `/api/fav-channels` | `GET`, `POST` | List or add predefined favorite channels (`{"name": "...", "query": "..."}`) stored in `data/fav_channels.json` |
 | `/api/fav-channels/<id>` | `DELETE` | Remove a predefined favorite channel |
 | `/api/watch-history` | `GET`, `POST`, `DELETE` | List, record (deduplicated, play count + completed, capped by `MAX_WATCH_HISTORY`), or clear watch history (`data/watch_history.json`) |
@@ -100,12 +107,13 @@ docker compose up -d --build
 | `/api/clip` / `/clip` | `GET`, `POST`, `DELETE` | Shared clipboard drop stored in `data/clipboard.json`. Send via `GET /clip?text=<value>` (aliases `t`, `url`, `u`) or `POST`; retrieve via `GET` (plain text on `/clip`, JSON on `/api/clip`); clear via `DELETE` |
 | `/thumb/<video_id>.jpg` | `GET`, `HEAD` | Proxies `https://i.ytimg.com/vi/<video_id>/mqdefault.jpg` (cached 24h) |
 | `/stream/<video_id>.mp4[?mode=remux|direct]` | `GET`, `HEAD` | Optional `?mode=remux` (alias `hd`) or `?mode=direct` overrides server default `STREAM_MODE`; in `hd`/`remux` mode, remuxes native 720p H.264/AAC to cached `+faststart` MP4 and serves RFC-7233 `206` ranges (`416` on out-of-range); falls back to direct proxy using `yt-dlp -j` exact headers |
-| `/client-log?m=<msg>` | `GET` | Diagnostic beacon logging playback/error events + `User-Agent` to stdout |
-| `/*` | `GET`, `HEAD` | Static assets from `public/` (safe subpath check) |
+| `/client-log?m=<msg>` | `GET` | Diagnostic beacon logging playback/error events + `User-Agent` to stdout (quiet for non-errors unless `DEBUG_LOGS=1`) |
+| `/*` | `GET`, `HEAD` | Static assets from `public/` (safe subpath check; `index.html` served with `Cache-Control: no-store, max-age=0` to avoid stale iOS Home Screen shells) |
 
 ### Validation & Security Notes
 
 - Playlist URLs are validated by `normalize_playlist_url()` (only `youtube.com`, `www.youtube.com`, `m.youtube.com`, `music.youtube.com` with `list=<id>` matching `^[A-Za-z0-9_-]{10,64}$`, or raw playlist ID).
+- Channel URLs, handles, and IDs are validated by `normalize_channel_url()` (`@handle`, `UC...` 24-char ID, or YouTube channel URL paths); plain text names are searched via YouTube's channels-only filter (`sp=EgIQAg==`).
 - Video IDs are strictly validated against `^[A-Za-z0-9_-]{6,20}$` before invoking `yt-dlp` or fetching thumbnails.
 - **No built-in authentication:** Do not expose port `3691` publicly without Cloudflare Access / VPN / reverse-proxy auth.
 - Do not hardcode passwords, cookies, or secrets in the repository.
@@ -119,6 +127,8 @@ Rules proven on legacy **iPad hardware running iOS 9.3.5** (`AppleWebKit/601.1.4
 - **Never use:** `let`, `const`, arrow functions (`=>`), template literals (`` ` ``), `fetch()`, `Promise`, `async`/`await`, `class`, `for..of`, destructuring, spread `...`, `Object.assign`, `.includes()`, or `.find()`.
 - Wrap `window.localStorage` in `try/catch` (throws in iOS 9 Private Browsing).
 - Call `video.pause(); video.setAttribute("src", url); video.load(); video.play();` **synchronously inside the user tap handler** so iOS 9 allows playback.
+- Use inline `<svg>` icons instead of newer Unicode emojis (missing on iOS 9/10 fonts).
+- For clipboard copy (`Pull` modal), use a pre-selected `<textarea>` + synchronous `document.execCommand("copy")` inside the tap handler (`navigator.clipboard.writeText` is unavailable before iOS 13.4).
 - Bump `?v=<n>` on `styles.css` and `app.js` in `public/index.html` whenever modifying assets so Safari reloads cleanly.
 
 ### CSS (`public/styles.css`) — iOS 9 Safari Safe
