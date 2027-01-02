@@ -3,7 +3,7 @@ FROM python:3.12-alpine
 WORKDIR /app
 
 RUN apk add --no-cache ffmpeg nodejs && \
-    pip install --no-cache-dir -U "yt-dlp[default]"
+    pip install --no-cache-dir -U "yt-dlp[default]" pychromecast
 
 COPY server.py /app/server.py
 COPY public /app/public

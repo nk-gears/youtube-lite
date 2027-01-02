@@ -21,6 +21,15 @@
     favChannels: [],      // [{ id, name, query }]
     watchHistory: [],     // [{ id, title, channel, ..., watched_at, play_count, completed }]
     lastHistoryId: "",    // deduplicate pause/resume within same video load
+    pendingSeek: null,    // { id, time } to restore after Home Screen reload
+    lastResumeSaveMs: 0,
+    castMode: false,
+    castSource: "pi",     // "pi" (Via Pi) | "youtube" (Play Direct via YouTube app)
+    castDevices: [],
+    castDeviceUuid: "",
+    castStatus: null,
+    castPollTimer: null,
+    castLastPlayerState: "",
     savedPlaylists: [],
     toastTimer: null
   };
@@ -102,10 +111,28 @@
         opt.value = ch.query || ch.name;
         opt.textContent = ch.name;
         opt.setAttribute("data-name", ch.name);
+        opt.setAttribute("data-type", ch.type || "channel");
         sel.appendChild(opt);
       }
       if (currVal) sel.value = currVal;
+      updateNowActionIcons();
     });
+  }
+
+  function findFavChannelEntry(item) {
+    if (!item) return null;
+    var chName = String(item.channel || "").toLowerCase();
+    var chId = String(item.channel_id || "").toLowerCase();
+    if (!chName && !chId) return null;
+    for (var i = 0; i < state.favChannels.length; i++) {
+      var fc = state.favChannels[i];
+      var fcId = String(fc.id || "").toLowerCase();
+      var fcName = String(fc.name || "").toLowerCase();
+      var fcQuery = String(fc.query || "").toLowerCase();
+      if (chId && (fcId === chId || fcQuery === chId)) return fc;
+      if (chName && (fcName === chName || fcId === chName)) return fc;
+    }
+    return null;
   }
 
   function storageGet(key) {
@@ -181,6 +208,9 @@
     if (rep === "all" || rep === "one" || rep === "off") state.repeat = rep;
     var mode = storageGet("ytlite_stream_mode");
     if (mode === "direct" || mode === "remux") state.streamMode = mode;
+    var cs = storageGet("ytlite_cast_source");
+    if (cs === "youtube" || cs === "pi") state.castSource = cs;
+    updateCastSourceUI();
     var rateStr = storageGet("ytlite_playback_rate");
     var parsedRate = parseFloat(rateStr);
     if (parsedRate === 0.75 || parsedRate === 1 || parsedRate === 1.25 || parsedRate === 1.5 || parsedRate === 2) {
@@ -412,6 +442,7 @@
     var favBtn = el("now-fav");
     var playedBtn = el("now-played");
     var archBtn = el("now-archive");
+    var favChBtn = el("now-fav-channel");
     favBtn.disabled = !hasItem;
     playedBtn.disabled = !hasItem;
     archBtn.disabled = !hasItem;
@@ -419,12 +450,27 @@
       favBtn.className = "icon-btn";
       playedBtn.className = "icon-btn";
       archBtn.className = "icon-btn";
+      if (favChBtn) {
+        favChBtn.disabled = true;
+        favChBtn.className = "icon-btn";
+        favChBtn.title = "Favourite this channel";
+      }
       return;
     }
-    var m = getVideoMeta(state.items[state.currentIndex].id);
+    var curItem = state.items[state.currentIndex];
+    var m = getVideoMeta(curItem.id);
     favBtn.className = "icon-btn" + (m.fav ? " fav-on" : "");
     playedBtn.className = "icon-btn" + (m.played ? " played-on" : "");
     archBtn.className = "icon-btn" + (m.archived ? " archived-on" : "");
+    if (favChBtn) {
+      var hasCh = !!(curItem.channel || curItem.channel_id);
+      favChBtn.disabled = !hasCh;
+      var savedCh = hasCh ? findFavChannelEntry(curItem) : null;
+      favChBtn.className = "icon-btn" + (savedCh ? " fav-ch-on" : "");
+      favChBtn.title = savedCh
+        ? ('Remove "' + (savedCh.name || curItem.channel) + '" from Fav Channels')
+        : "Favourite this channel";
+    }
   }
 
   function getQueryParam(name) {
@@ -438,6 +484,14 @@
       }
     }
     return "";
+  }
+
+  function looksLikeRemoteFeed(raw) {
+    var s = trim(raw);
+    if (!/^https?:\/\//i.test(s)) return false;
+    if (/^https?:\/\/(?:www\.|m\.|music\.)?youtube\.com(\/|$|\?)/i.test(s)) return false;
+    if (/^https?:\/\/youtu\.be(\/|$|\?)/i.test(s)) return false;
+    return true;
   }
 
   function looksLikePlaylist(raw) {
@@ -454,13 +508,100 @@
   function loadInput(rawInput, forceRefresh) {
     var s = trim(rawInput);
     if (!s) {
-      showToast("Enter a playlist URL/ID, @handle, or channel name", true);
+      showToast("Enter a playlist URL/ID, @handle, channel name, or JSON feed URL", true);
       return;
     }
-    if (looksLikePlaylist(s)) {
+    if (looksLikeRemoteFeed(s)) {
+      loadRemoteFeed(s, forceRefresh, true, "");
+    } else if (looksLikePlaylist(s)) {
       loadPlaylist(s, forceRefresh);
     } else {
       loadChannel(s, forceRefresh, true);
+    }
+  }
+
+  function loadResumeState() {
+    var raw = storageGet("ytlite_resume_state");
+    if (!raw) return null;
+    try {
+      var obj = JSON.parse(raw);
+      return (obj && typeof obj === "object") ? obj : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function saveResumeState(overrideTime) {
+    if (state.currentIndex < 0 || state.currentIndex >= state.items.length) return;
+    var item = state.items[state.currentIndex];
+    if (!item || !item.id) return;
+    var pl = state.playlist || {};
+    var sourceKind = pl.kind || "playlist";
+    var sourceQuery = "";
+    var sourceName = "";
+    if (sourceKind === "channel") {
+      sourceQuery = state.channelQuery || pl.url || "";
+      sourceName = el("playlist-input").value || pl.title || sourceQuery;
+    } else if (sourceKind === "remote") {
+      sourceQuery = pl.url || "";
+      sourceName = el("playlist-input").value || pl.title || sourceQuery;
+    } else if (sourceKind === "playlist") {
+      sourceQuery = pl.url || el("playlist-input").value || "";
+      sourceName = pl.title || sourceQuery;
+    } else {
+      sourceQuery = sourceKind;
+      sourceName = pl.title || "";
+    }
+    var curTime = (overrideTime !== undefined) ? overrideTime : (video.currentTime || 0);
+    if (isNaN(curTime) || curTime < 0) curTime = 0;
+    var payload = {
+      sourceKind: sourceKind,
+      sourceQuery: sourceQuery,
+      sourceName: sourceName,
+      videoId: item.id,
+      index: state.currentIndex,
+      time: Math.floor(curTime),
+      tab: state.queueTab,
+      updatedAt: new Date().getTime()
+    };
+    storageSet("ytlite_resume_state", JSON.stringify(payload));
+  }
+
+  function findItemIndexByResume(items, resumeObj) {
+    if (!items || !items.length || !resumeObj) return 0;
+    if (resumeObj.videoId) {
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].id === resumeObj.videoId) return i;
+      }
+    }
+    var idx = parseInt(resumeObj.index, 10);
+    if (!isNaN(idx) && idx >= 0 && idx < items.length) return idx;
+    return 0;
+  }
+
+  function applyPendingSeek() {
+    var ps = state.pendingSeek;
+    if (!ps) return;
+    if (state.currentIndex < 0 || state.currentIndex >= state.items.length) return;
+    var item = state.items[state.currentIndex];
+    if (!item || item.id !== ps.id) {
+      state.pendingSeek = null;
+      return;
+    }
+    if (ps.time >= 5) {
+      var target = ps.time;
+      var dur = video.duration;
+      if (dur && !isNaN(dur) && dur > 0 && target >= dur - 3) {
+        state.pendingSeek = null;
+        return;
+      }
+      try {
+        video.currentTime = target;
+        state.pendingSeek = null;
+        showToast("Resumed at " + formatDuration(target) + " — tap Play");
+      } catch (e) {}
+    } else {
+      state.pendingSeek = null;
     }
   }
 
@@ -468,8 +609,7 @@
     loadPrefs();
     loadSavedPlaylists();
     loadFavChannels();
-    loadWatchHistory(false);
-    loadVideoMeta();
+    syncExistingCastSession();
 
     xhrJSON("GET", "/api/config", null, function (err, cfg) {
       if (cfg && cfg.target_height) {
@@ -483,10 +623,69 @@
 
       var urlChannel = trim(getQueryParam("channel"));
       if (urlChannel) {
+        loadWatchHistory(false);
+        loadVideoMeta();
         var urlChName = trim(getQueryParam("name")) || urlChannel;
         el("playlist-input").value = urlChName;
         state.queueTab = "channel";
         loadChannel(urlChannel, false, true, urlChName);
+        return;
+      }
+
+      var resume = loadResumeState();
+      if (resume && resume.sourceKind === "favs") {
+        loadWatchHistory(false);
+        state.queueTab = resume.tab || "favs";
+        xhrJSON("GET", "/api/video-meta", null, function (mErr, mData) {
+          if (!mErr && mData && mData.items) state.videoMeta = mData.items;
+          var favs = getGlobalFavItems();
+          if (favs.length) {
+            state.playlist = { id: "favs", kind: "favs", title: "Favorites", url: "" };
+            state.items = favs;
+            var fi = findItemIndexByResume(favs, resume);
+            prepareVideo(fi, false, resume.time);
+          }
+          renderQueue();
+        });
+        return;
+      }
+
+      if (resume && resume.sourceKind === "history") {
+        loadVideoMeta();
+        state.queueTab = resume.tab || "history";
+        xhrJSON("GET", "/api/watch-history", null, function (hErr, hData) {
+          if (!hErr && hData && hData.items) state.watchHistory = hData.items;
+          if (state.watchHistory.length) {
+            state.playlist = { id: "history", kind: "history", title: "Watch History", url: "" };
+            state.items = state.watchHistory;
+            var hi = findItemIndexByResume(state.watchHistory, resume);
+            prepareVideo(hi, false, resume.time);
+          }
+          renderQueue();
+        });
+        return;
+      }
+
+      loadWatchHistory(false);
+      loadVideoMeta();
+
+      if (resume && resume.sourceKind === "remote" && resume.sourceQuery) {
+        el("playlist-input").value = resume.sourceName || resume.sourceQuery;
+        state.queueTab = resume.tab || "all";
+        loadRemoteFeed(resume.sourceQuery, false, true, resume.sourceName, resume);
+        return;
+      }
+
+      if (resume && resume.sourceKind === "channel" && resume.sourceQuery) {
+        el("playlist-input").value = resume.sourceName || resume.sourceQuery;
+        state.queueTab = resume.tab || "channel";
+        loadChannel(resume.sourceQuery, false, true, resume.sourceName, resume);
+        return;
+      }
+
+      if (resume && resume.sourceKind === "playlist" && resume.sourceQuery) {
+        el("playlist-input").value = resume.sourceQuery;
+        loadPlaylist(resume.sourceQuery, false, resume);
         return;
       }
 
@@ -500,7 +699,7 @@
   }
 
   // --- Playlists ---
-  function loadPlaylist(rawUrl, forceRefresh) {
+  function loadPlaylist(rawUrl, forceRefresh, resumeObj) {
     var urlStr = trim(rawUrl);
     if (!urlStr) {
       showToast("Paste a YouTube playlist URL or ID", true);
@@ -520,7 +719,11 @@
       state.playlist = data;
       state.items = data.items || [];
       state.currentIndex = -1;
-      if (state.queueTab === "channel") state.queueTab = "upcoming";
+      if (resumeObj && (resumeObj.tab === "upcoming" || resumeObj.tab === "all")) {
+        state.queueTab = resumeObj.tab;
+      } else if (state.queueTab === "channel") {
+        state.queueTab = "upcoming";
+      }
       el("playlist-input").value = data.url || urlStr;
       storageSet("ytlite_last_playlist", data.url || urlStr);
 
@@ -532,22 +735,25 @@
         return;
       }
 
-      // Auto-select first video without auto-starting (iOS 9 requires user tap to start audio/video)
-      state.currentIndex = 0;
-      prepareVideo(0, false);
+      var targetIdx = resumeObj ? findItemIndexByResume(state.items, resumeObj) : 0;
+      var targetTime = resumeObj ? (parseInt(resumeObj.time, 10) || 0) : 0;
+      state.currentIndex = targetIdx;
+      prepareVideo(targetIdx, false, targetTime);
       renderQueue();
-      showToast("Loaded " + state.items.length + " video(s)");
+      if (!resumeObj) {
+        showToast("Loaded " + state.items.length + " video(s)");
+      }
     });
   }
 
-  function loadChannel(rawQuery, forceRefresh, setAsActive, displayName) {
+  function loadChannel(rawQuery, forceRefresh, setAsActive, displayName, resumeObj) {
     var qStr = trim(rawQuery);
     if (!qStr) {
       showToast("Enter a channel name, @handle, or URL", true);
       return;
     }
     var shownLabel = trim(displayName || "");
-    state.queueTab = "channel";
+    state.queueTab = (resumeObj && resumeObj.tab) ? resumeObj.tab : "channel";
     state.channelQuery = qStr;
     if (shownLabel) {
       el("playlist-input").value = shownLabel;
@@ -575,14 +781,65 @@
         el("playlist-input").value = inputVal;
         storageSet("ytlite_last_playlist", data.url || qStr);
         if (state.items.length) {
-          state.currentIndex = 0;
-          prepareVideo(0, false);
+          var targetIdx = resumeObj ? findItemIndexByResume(state.items, resumeObj) : 0;
+          var targetTime = resumeObj ? (parseInt(resumeObj.time, 10) || 0) : 0;
+          state.currentIndex = targetIdx;
+          prepareVideo(targetIdx, false, targetTime);
         } else {
           updatePlayerPanel();
         }
       }
       renderQueue();
-      showToast('Channel "' + (data.title || qStr) + '": ' + state.channelItems.length + " video(s)");
+      if (!resumeObj) {
+        showToast('Channel "' + (data.title || qStr) + '": ' + state.channelItems.length + " video(s)");
+      }
+    });
+  }
+
+  function loadRemoteFeed(rawUrl, forceRefresh, setAsActive, displayName, resumeObj) {
+    var urlStr = trim(rawUrl);
+    if (!urlStr) {
+      showToast("Enter a remote JSON feed URL", true);
+      return;
+    }
+    var shownLabel = trim(displayName || "");
+    if (shownLabel) {
+      el("playlist-input").value = shownLabel;
+    }
+    el("queue-title").textContent = shownLabel || "Custom Source";
+    el("queue-subtitle").textContent = "Loading remote feed...";
+    el("queue-list").innerHTML = '<div class="empty-list">Loading videos from remote source...</div>';
+
+    var api = "/api/remote-feed?url=" + encodeURIComponent(urlStr) +
+      (shownLabel ? ("&title=" + encodeURIComponent(shownLabel)) : "") +
+      (forceRefresh ? "&refresh=1" : "");
+    xhrJSON("GET", api, null, function (err, data) {
+      if (err || !data) {
+        el("queue-subtitle").textContent = "Feed load failed";
+        el("queue-list").innerHTML = '<div class="empty-list">' + esc(err || "Failed to load remote feed.") + '</div>';
+        showToast("Feed error: " + (err || "error"), true);
+        return;
+      }
+      if (setAsActive) {
+        state.playlist = data;
+        state.items = data.items || [];
+        state.currentIndex = -1;
+        state.queueTab = (resumeObj && (resumeObj.tab === "upcoming" || resumeObj.tab === "all")) ? resumeObj.tab : "all";
+        el("playlist-input").value = shownLabel || data.title || urlStr;
+        storageSet("ytlite_last_playlist", urlStr);
+        if (state.items.length) {
+          var targetIdx = resumeObj ? findItemIndexByResume(state.items, resumeObj) : 0;
+          var targetTime = resumeObj ? (parseInt(resumeObj.time, 10) || 0) : 0;
+          state.currentIndex = targetIdx;
+          prepareVideo(targetIdx, false, targetTime);
+        } else {
+          updatePlayerPanel();
+        }
+      }
+      renderQueue();
+      if (!resumeObj) {
+        showToast('Loaded "' + (data.title || "Custom Source") + '": ' + (data.items ? data.items.length : 0) + " video(s)");
+      }
     });
   }
 
@@ -807,6 +1064,87 @@
     });
   }
 
+  function openSaveVideoModal() {
+    if (state.currentIndex < 0 || state.currentIndex >= state.items.length) {
+      showToast("Select a video first", true);
+      return;
+    }
+    var item = state.items[state.currentIndex];
+    var titleParam = item.title ? ("&title=" + encodeURIComponent(item.title)) : "";
+    var dl360 = "/download/" + encodeURIComponent(item.id) + ".mp4?quality=360" + titleParam;
+    var dl720 = "/download/" + encodeURIComponent(item.id) + ".mp4?quality=720" + titleParam;
+    var fullUrl = window.location.origin + dl360;
+
+    el("modal-title").textContent = "Save Video / Offline";
+    var body = el("modal-body");
+    body.innerHTML = "";
+
+    var nameDiv = document.createElement("div");
+    nameDiv.className = "clip-meta";
+    nameDiv.style.marginTop = "0";
+    nameDiv.style.color = "#f1f3f7";
+    nameDiv.style.fontWeight = "600";
+    nameDiv.textContent = item.title || item.id;
+    body.appendChild(nameDiv);
+
+    var acts = document.createElement("div");
+    acts.className = "clip-actions";
+
+    var btn360 = document.createElement("a");
+    btn360.className = "ctrl-btn primary link-btn";
+    btn360.href = dl360;
+    btn360.setAttribute("download", (item.id || "video") + ".mp4");
+    btn360.target = "_blank";
+    btn360.rel = "noopener";
+    btn360.textContent = "Download 360p MP4";
+    acts.appendChild(btn360);
+
+    var btn720 = document.createElement("a");
+    btn720.className = "ctrl-btn link-btn";
+    btn720.href = dl720;
+    btn720.setAttribute("download", (item.id || "video") + ".mp4");
+    btn720.target = "_blank";
+    btn720.rel = "noopener";
+    btn720.textContent = "Download 720p MP4";
+    acts.appendChild(btn720);
+
+    body.appendChild(acts);
+
+    var label = document.createElement("div");
+    label.className = "clip-meta";
+    label.textContent = "Direct MP4 URL (paste into VLC or Documents app for offline playback on iPad 4):";
+    body.appendChild(label);
+
+    var ta = document.createElement("textarea");
+    ta.className = "clip-textarea";
+    ta.style.minHeight = "70px";
+    ta.readOnly = true;
+    ta.value = fullUrl;
+    body.appendChild(ta);
+
+    var copyRow = document.createElement("div");
+    copyRow.className = "clip-actions";
+    copyRow.style.marginTop = "8px";
+    var copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "ctrl-btn";
+    copyBtn.textContent = "Copy 360p URL";
+    copyBtn.onclick = function () {
+      copyTextFromTextarea(ta);
+    };
+    copyRow.appendChild(copyBtn);
+    body.appendChild(copyRow);
+
+    var hint = document.createElement("div");
+    hint.className = "clip-hint";
+    hint.innerHTML =
+      "<strong>iPad 4 (iOS 10.3.3) offline tip:</strong> Safari on iOS 10 does not support in-browser Service Worker offline video caching or direct saving to the stock Videos app. " +
+      "Install <strong>VLC for Mobile</strong> or <strong>Documents</strong> (last compatible iOS 10 version), paste the URL above to download for 100% offline playback — or download on your Mac and sync via Finder/iTunes into the Videos app.";
+    body.appendChild(hint);
+
+    el("modal-overlay").className = "";
+  }
+
   // --- Playback ---
   function buildStreamUrl(item) {
     var base = item.stream_url || ("/stream/" + encodeURIComponent(item.id) + ".mp4");
@@ -814,11 +1152,13 @@
     return base + sep + "mode=" + encodeURIComponent(state.streamMode);
   }
 
-  function prepareVideo(idx, startPlaying) {
+  function prepareVideo(idx, startPlaying, resumeSec) {
     if (idx < 0 || idx >= state.items.length) return;
     state.currentIndex = idx;
     var item = state.items[idx];
     var streamUrl = buildStreamUrl(item);
+    var seekSec = parseInt(resumeSec, 10) || 0;
+    state.pendingSeek = (seekSec >= 5) ? { id: item.id, time: seekSec } : null;
 
     el("video-empty").className = "hidden";
     state.lastHistoryId = "";
@@ -827,8 +1167,17 @@
     video.setAttribute("poster", item.thumbnail);
     try { video.load(); } catch (e) {}
     applyPlaybackRate();
+    saveResumeState(seekSec);
 
     if (startPlaying) {
+      if (state.castMode) {
+        video.pause();
+        castPlayItem(item, seekSec);
+        updatePlayerPanel();
+        updateControlStates();
+        renderQueue();
+        return;
+      }
       clientLog("play id=" + item.id + " idx=" + idx + " mode=" + state.streamMode);
       state.lastHistoryId = item.id;
       recordWatchHistory(item, undefined, true);
@@ -849,7 +1198,243 @@
     renderQueue();
   }
 
+  function castRefreshDevices(forceRefresh, onDone) {
+    var sel = el("cast-device-select");
+    if (sel) sel.innerHTML = '<option value="">Scanning LAN...</option>';
+    xhrJSON("GET", "/api/cast/devices" + (forceRefresh ? "?refresh=1" : ""), null, function (err, data) {
+      if (err || !data || data.available === false) {
+        if (sel) sel.innerHTML = '<option value="">Cast unavailable</option>';
+        showToast((data && data.error) ? data.error : (err || "Cast unavailable"), true);
+        if (onDone) onDone([]);
+        return;
+      }
+      state.castDevices = data.items || [];
+      if (!sel) {
+        if (onDone) onDone(state.castDevices);
+        return;
+      }
+      sel.innerHTML = "";
+      if (!state.castDevices.length) {
+        sel.innerHTML = '<option value="">No Chromecasts found</option>';
+        if (onDone) onDone([]);
+        return;
+      }
+      var savedUuid = (state.castStatus && state.castStatus.active && state.castStatus.device_uuid)
+        ? state.castStatus.device_uuid
+        : (state.castDeviceUuid || storageGet("ytlite_cast_device") || "");
+      var matched = "";
+      for (var i = 0; i < state.castDevices.length; i++) {
+        var d = state.castDevices[i];
+        var opt = document.createElement("option");
+        opt.value = d.uuid;
+        opt.textContent = d.name + (d.model ? (" (" + d.model + ")") : "");
+        sel.appendChild(opt);
+        if (d.uuid === savedUuid || d.name === savedUuid) matched = d.uuid;
+      }
+      sel.value = matched || state.castDevices[0].uuid;
+      state.castDeviceUuid = sel.value;
+      storageSet("ytlite_cast_device", state.castDeviceUuid);
+      if (onDone) onDone(state.castDevices);
+    });
+  }
+
+  function castAttach(deviceRef, cb) {
+    xhrJSON("POST", "/api/cast/attach", { device: deviceRef || "" }, function (err, st) {
+      if (!err && st) {
+        applyCastStatus(st);
+      }
+      if (cb) cb(err, st);
+    });
+  }
+
+  function syncExistingCastSession() {
+    xhrJSON("GET", "/api/cast/status", null, function (err, st) {
+      if (err || !st || !st.active) return;
+      var ps = st.player_state || "";
+      if (ps === "PLAYING" || ps === "PAUSED" || ps === "BUFFERING") {
+        state.castMode = true;
+        if (st.device_uuid) {
+          state.castDeviceUuid = st.device_uuid;
+          storageSet("ytlite_cast_device", st.device_uuid);
+        }
+        var btn = el("btn-cast");
+        if (btn) btn.className = "ctrl-btn toggle on";
+        applyCastStatus(st);
+        startCastPolling();
+      }
+    });
+  }
+
+  function updateCastSourceUI() {
+    var piBtn = el("cast-src-pi");
+    var ytBtn = el("cast-src-yt");
+    var note = el("cast-src-note");
+    var isYt = (state.castSource === "youtube");
+    if (piBtn) piBtn.className = "ctrl-btn cast-src-btn" + (isYt ? "" : " on");
+    if (ytBtn) ytBtn.className = "ctrl-btn cast-src-btn" + (isYt ? " on" : "");
+    if (note) {
+      note.textContent = isYt
+        ? "Direct from YouTube app (may show ads)"
+        : "Streams from Pi (ad-free)";
+    }
+  }
+
+  function castPlayItem(item, startSec, overrideSource) {
+    if (!item || !item.id) return;
+    var dev = state.castDeviceUuid || (el("cast-device-select") ? el("cast-device-select").value : "");
+    if (!dev) {
+      showToast("Select a Chromecast device first", true);
+      return;
+    }
+    var src = (overrideSource === "youtube" || overrideSource === "pi") ? overrideSource : state.castSource;
+    el("cast-state-label").textContent = (src === "youtube") ? "YOUTUBE..." : "LOADING...";
+    state.lastHistoryId = item.id;
+    recordWatchHistory(item, undefined, true);
+    xhrJSON("POST", "/api/cast/play", {
+      device: dev,
+      video_id: item.id,
+      title: item.title || item.id,
+      mode: state.streamMode,
+      source: src,
+      start_time: startSec || 0
+    }, function (err, st) {
+      if (err) {
+        el("cast-state-label").textContent = "ERROR";
+        showToast("Cast failed: " + err, true);
+        return;
+      }
+      applyCastStatus(st);
+      showToast((src === "youtube" ? "Playing directly on " : "Casting to ") + (st && st.device ? st.device : "TV"));
+    });
+  }
+
+  function applyCastStatus(st) {
+    if (!st) return;
+    state.castStatus = st;
+    var pState = st.player_state || (st.active ? "IDLE" : "OFF");
+    el("cast-state-label").textContent = (st.active && st.source === "youtube") ? ("YT · " + pState) : pState;
+    if (st.active && st.device_uuid && el("cast-device-select") && el("cast-device-select").value !== st.device_uuid) {
+      var sel = el("cast-device-select");
+      for (var si = 0; si < sel.options.length; si++) {
+        if (sel.options[si].value === st.device_uuid) {
+          sel.value = st.device_uuid;
+          state.castDeviceUuid = st.device_uuid;
+          break;
+        }
+      }
+    }
+    if (st.title) {
+      el("cast-now-title").textContent = st.title;
+    } else if (st.active && (pState === "PLAYING" || pState === "PAUSED" || pState === "BUFFERING") && st.app_name) {
+      el("cast-now-title").textContent = "Playing on " + st.app_name;
+    } else if (state.currentIndex >= 0 && state.currentIndex < state.items.length) {
+      el("cast-now-title").textContent = state.items[state.currentIndex].title || "";
+    }
+    var isPlaying = (pState === "PLAYING" || pState === "BUFFERING");
+    el("cast-playpause").innerHTML = isPlaying ? "&#10074;&#10074; Pause" : "&#9654; Play";
+    var cur = Math.floor(st.current_time || 0);
+    var dur = Math.floor(st.duration || 0);
+    el("cast-cur-time").textContent = formatDuration(cur) || "0:00";
+    el("cast-dur-time").textContent = formatDuration(dur) || "0:00";
+    var seekEl = el("cast-seek");
+    if (seekEl && dur > 0) {
+      seekEl.max = String(dur);
+      seekEl.value = String(Math.min(cur, dur));
+    }
+    var vol = (st.volume_level !== undefined && st.volume_level !== null) ? st.volume_level : 50;
+    el("cast-volume").value = String(vol);
+    el("cast-vol-label").textContent = st.volume_muted ? "Muted" : (vol + "%");
+    el("cast-mute-btn").textContent = st.volume_muted ? "Unmute" : "Mute";
+
+    // Auto-advance when Chromecast finishes playing
+    if (state.castMode && state.castLastPlayerState === "PLAYING" && pState === "IDLE" && st.idle_reason === "FINISHED") {
+      if (state.currentIndex >= 0 && state.currentIndex < state.items.length) {
+        var fin = state.items[state.currentIndex];
+        recordWatchHistory(fin, true, false);
+        if (!getVideoMeta(fin.id).played) updateVideoMeta(fin.id, { played: true }, fin);
+        saveResumeState(0);
+      }
+      if (state.autoPlay || state.repeat === "one") {
+        playNext(false);
+      }
+    }
+    state.castLastPlayerState = pState;
+  }
+
+  function startCastPolling() {
+    stopCastPolling();
+    state.castPollTimer = setInterval(function () {
+      if (!state.castMode) return;
+      xhrJSON("GET", "/api/cast/status", null, function (err, st) {
+        if (!err && st) applyCastStatus(st);
+      });
+    }, 2000);
+  }
+
+  function stopCastPolling() {
+    if (state.castPollTimer) {
+      clearInterval(state.castPollTimer);
+      state.castPollTimer = null;
+    }
+  }
+
+  function openCastModal() {
+    var ov = el("cast-modal-overlay");
+    if (ov) ov.className = "";
+    updateCastSourceUI();
+    var st = state.castStatus;
+    var tvActive = st && st.active && (st.player_state === "PLAYING" || st.player_state === "PAUSED" || st.player_state === "BUFFERING");
+    if (!tvActive && state.currentIndex >= 0 && state.currentIndex < state.items.length) {
+      el("cast-now-title").textContent = state.items[state.currentIndex].title || "";
+    }
+  }
+
+  function closeCastModal() {
+    var ov = el("cast-modal-overlay");
+    if (ov) ov.className = "hidden";
+  }
+
+  function setCastMode(enabled) {
+    state.castMode = !!enabled;
+    var btn = el("btn-cast");
+    if (btn) btn.className = "ctrl-btn toggle" + (state.castMode ? " on" : "");
+    if (state.castMode) {
+      video.pause();
+      openCastModal();
+      startCastPolling();
+      // Immediately check for an active server session or attach non-destructively to the TV
+      xhrJSON("GET", "/api/cast/status", null, function (err, st) {
+        var alreadyActive = !err && st && st.active && (st.player_state === "PLAYING" || st.player_state === "PAUSED" || st.player_state === "BUFFERING");
+        if (!err && st) applyCastStatus(st);
+        castRefreshDevices(false, function (devices) {
+          if (!alreadyActive && devices && devices.length) {
+            castAttach(state.castDeviceUuid || devices[0].uuid);
+          }
+        });
+      });
+    } else {
+      closeCastModal();
+      stopCastPolling();
+      xhrJSON("POST", "/api/cast/stop", { disconnect: false }, function () {});
+      showToast("Cast Mode OFF");
+    }
+    updateControlStates();
+  }
+
   function togglePlayPause() {
+    if (state.castMode) {
+      var ps = state.castStatus ? state.castStatus.player_state : "";
+      if (ps === "PLAYING" || ps === "BUFFERING") {
+        xhrJSON("POST", "/api/cast/pause", {}, function (err, st) { if (!err && st) applyCastStatus(st); });
+      } else if (ps === "PAUSED") {
+        xhrJSON("POST", "/api/cast/resume", {}, function (err, st) { if (!err && st) applyCastStatus(st); });
+      } else if (state.currentIndex >= 0 && state.currentIndex < state.items.length) {
+        castPlayItem(state.items[state.currentIndex], Math.floor(video.currentTime || 0));
+      } else if (state.items.length) {
+        prepareVideo(0, true);
+      }
+      return;
+    }
     if (state.currentIndex < 0 && state.items.length) {
       prepareVideo(0, true);
       return;
@@ -955,6 +1540,8 @@
     el("btn-play").disabled = !hasItems;
     el("btn-next").disabled = !hasItems;
     el("btn-fullscreen").disabled = !hasItems;
+    var svBtn = el("btn-save-video");
+    if (svBtn) svBtn.disabled = !hasItems;
     el("btn-play").innerHTML = (!video.paused && hasItems) ? "&#10074;&#10074; Pause" : "&#9654; Play";
 
     el("btn-autoplay").className = "ctrl-btn toggle" + (state.autoPlay ? " on" : "");
@@ -1252,8 +1839,13 @@
       if (!q) return;
       var opt = sel.options[sel.selectedIndex];
       var name = (opt && opt.getAttribute("data-name")) ? opt.getAttribute("data-name") : (opt ? opt.textContent : q);
+      var ftype = (opt && opt.getAttribute("data-type")) ? opt.getAttribute("data-type") : "channel";
       el("playlist-input").value = name;
-      loadChannel(q, false, true, name);
+      if (ftype === "remote" || looksLikeRemoteFeed(q)) {
+        loadRemoteFeed(q, false, true, name);
+      } else {
+        loadChannel(q, false, true, name);
+      }
     };
     el("playlist-input").onkeydown = function (ev) {
       var code = ev.keyCode || ev.which;
@@ -1295,6 +1887,10 @@
       });
     };
     el("refresh-btn").onclick = function () {
+      if (state.playlist && state.playlist.kind === "remote" && state.playlist.url) {
+        loadRemoteFeed(state.playlist.url, true, true, el("playlist-input").value || state.playlist.title);
+        return;
+      }
       if (state.queueTab === "channel" && (state.channelQuery || (state.channelData && state.channelData.url))) {
         loadChannel(state.channelQuery || state.channelData.url, true, state.playlist === state.channelData);
         return;
@@ -1386,6 +1982,74 @@
       }
     };
 
+    el("btn-save-video").onclick = openSaveVideoModal;
+    el("btn-cast").onclick = function () {
+      if (!state.castMode) {
+        setCastMode(true);
+      } else {
+        openCastModal();
+      }
+    };
+    el("cast-modal-close").onclick = closeCastModal;
+    el("cast-modal-overlay").onclick = function (ev) {
+      if (ev.target === el("cast-modal-overlay")) closeCastModal();
+    };
+    el("cast-prev").onclick = playPrev;
+    el("cast-next").onclick = function () { playNext(true); };
+    el("cast-device-select").onchange = function () {
+      state.castDeviceUuid = el("cast-device-select").value;
+      storageSet("ytlite_cast_device", state.castDeviceUuid);
+      if (state.castMode && state.castDeviceUuid) {
+        castAttach(state.castDeviceUuid);
+      }
+    };
+    el("cast-refresh-btn").onclick = function () {
+      castRefreshDevices(true);
+    };
+    el("cast-src-pi").onclick = function () {
+      state.castSource = "pi";
+      storageSet("ytlite_cast_source", "pi");
+      updateCastSourceUI();
+      if (state.castMode && state.currentIndex >= 0 && state.currentIndex < state.items.length) {
+        var curPos = (state.castStatus && state.castStatus.active) ? Math.floor(state.castStatus.current_time || 0) : Math.floor(video.currentTime || 0);
+        castPlayItem(state.items[state.currentIndex], curPos, "pi");
+      }
+    };
+    el("cast-src-yt").onclick = function () {
+      state.castSource = "youtube";
+      storageSet("ytlite_cast_source", "youtube");
+      updateCastSourceUI();
+      if (state.castMode && state.currentIndex >= 0 && state.currentIndex < state.items.length) {
+        var curPos = (state.castStatus && state.castStatus.active) ? Math.floor(state.castStatus.current_time || 0) : Math.floor(video.currentTime || 0);
+        castPlayItem(state.items[state.currentIndex], curPos, "youtube");
+      }
+    };
+    el("cast-stop-btn").onclick = function () {
+      xhrJSON("POST", "/api/cast/stop", { disconnect: true }, function (err, st) {
+        if (!err && st) applyCastStatus(st);
+        setCastMode(false);
+        showToast("Stopped casting");
+      });
+    };
+    el("cast-playpause").onclick = togglePlayPause;
+    el("cast-back15").onclick = function () {
+      xhrJSON("POST", "/api/cast/seek", { delta: -15 }, function (err, st) { if (!err && st) applyCastStatus(st); });
+    };
+    el("cast-fwd15").onclick = function () {
+      xhrJSON("POST", "/api/cast/seek", { delta: 15 }, function (err, st) { if (!err && st) applyCastStatus(st); });
+    };
+    el("cast-seek").onchange = function () {
+      var val = parseFloat(el("cast-seek").value) || 0;
+      xhrJSON("POST", "/api/cast/seek", { time: val }, function (err, st) { if (!err && st) applyCastStatus(st); });
+    };
+    el("cast-mute-btn").onclick = function () {
+      var isMuted = state.castStatus ? !!state.castStatus.volume_muted : false;
+      xhrJSON("POST", "/api/cast/volume", { muted: !isMuted }, function (err, st) { if (!err && st) applyCastStatus(st); });
+    };
+    el("cast-volume").onchange = function () {
+      var vol = parseInt(el("cast-volume").value, 10) || 0;
+      xhrJSON("POST", "/api/cast/volume", { level: vol }, function (err, st) { if (!err && st) applyCastStatus(st); });
+    };
     el("tab-upcoming").onclick = function () {
       state.queueTab = "upcoming";
       renderQueue();
@@ -1439,6 +2103,34 @@
       var cur = state.items[state.currentIndex];
       updateVideoMeta(cur.id, { archived: !getVideoMeta(cur.id).archived }, cur);
     };
+    el("now-fav-channel").onclick = function () {
+      if (state.currentIndex < 0 || state.currentIndex >= state.items.length) return;
+      var cur = state.items[state.currentIndex];
+      var chName = trim(cur.channel || cur.channel_id || "");
+      var chQuery = trim(cur.channel_id || cur.channel || "");
+      if (!chName || !chQuery) {
+        showToast("Channel info unavailable for this video", true);
+        return;
+      }
+      var existing = findFavChannelEntry(cur);
+      if (existing) {
+        xhrJSON("DELETE", "/api/fav-channels/" + encodeURIComponent(existing.id), null, function (err) {
+          if (err) { showToast("Remove failed: " + err, true); return; }
+          showToast('Removed "' + existing.name + '" from Fav Channels');
+          loadFavChannels();
+        });
+        return;
+      }
+      xhrJSON("POST", "/api/fav-channels", {
+        id: chQuery,
+        name: chName,
+        query: chQuery
+      }, function (err) {
+        if (err) { showToast("Failed to save channel: " + err, true); return; }
+        showToast('Added "' + chName + '" to Fav Channels');
+        loadFavChannels();
+      });
+    };
 
     // Icon-only queue filter buttons
     var filterMap = [
@@ -1459,8 +2151,24 @@
     }
 
     // HTML5 Video events
-    video.addEventListener("loadedmetadata", applyPlaybackRate);
-    video.addEventListener("canplay", applyPlaybackRate);
+    video.addEventListener("loadedmetadata", function () {
+      applyPlaybackRate();
+      applyPendingSeek();
+    });
+    video.addEventListener("canplay", function () {
+      applyPlaybackRate();
+      applyPendingSeek();
+    });
+    video.addEventListener("timeupdate", function () {
+      var now = new Date().getTime();
+      if (now - state.lastResumeSaveMs >= 3000) {
+        state.lastResumeSaveMs = now;
+        saveResumeState();
+      }
+    });
+    video.addEventListener("seeked", function () {
+      saveResumeState();
+    });
     video.addEventListener("play", function () {
       applyPlaybackRate();
       if (state.currentIndex >= 0 && state.currentIndex < state.items.length) {
@@ -1470,9 +2178,22 @@
           recordWatchHistory(playingItem, undefined, true);
         }
       }
+      saveResumeState();
       updateControlStates();
     });
-    video.addEventListener("pause", updateControlStates);
+    video.addEventListener("pause", function () {
+      saveResumeState();
+      updateControlStates();
+    });
+    window.addEventListener("pagehide", function () {
+      saveResumeState();
+    });
+    window.addEventListener("beforeunload", function () {
+      saveResumeState();
+    });
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) saveResumeState();
+    });
     video.addEventListener("webkitbeginfullscreen", function () {
       el("btn-fullscreen").innerHTML = "&#x26F6; Exit Fullscreen";
     });
@@ -1493,6 +2214,7 @@
         if (!getVideoMeta(finishedItem.id).played) {
           updateVideoMeta(finishedItem.id, { played: true }, finishedItem);
         }
+        saveResumeState(0);
       }
       if (state.autoPlay || state.repeat === "one") {
         playNext(false);

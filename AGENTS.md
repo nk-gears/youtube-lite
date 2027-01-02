@@ -9,13 +9,14 @@ Guide for coding agents working in the `youtube-lite` repository.
 Features:
 - Load any **public YouTube playlist** by full URL (`youtube.com/playlist?list=...`) or raw playlist ID (`PL...`), **or load a channel's videos** by channel name, `@handle`, `UC...` ID, or channel URL (via `/api/channel` and the **`Channel`** tab; clicking the channel name under the video opens `/?channel=<query>` in a new browser tab).
 - **Split-pane layout:** Video player on the **left** (`64%`, `<video controls playsinline webkit-playsinline>`), scrollable **Up Next** / **All** / **Channel** queue on the **right** (`36%`, stacks vertically below `820px`).
-- **Auto-Play** (ON by default, persisted in `localStorage`), **Shuffle**, **Repeat** (`Off` / `All` / `One`), **Mode toggle (`Remux` 720p cached vs `Direct` 360p proxy)**, **Fullscreen**, **Playback Speed** (`0.75x` / `1x` / `1.25x` / `1.5x` / `2x`, persisted in `localStorage`), **Previous / Play-Pause / Next**.
+- **Auto-Play** (ON by default, persisted in `localStorage`), **Shuffle**, **Repeat** (`Off` / `All` / `One`), **Mode toggle (`Remux` 720p cached vs `Direct` 360p proxy)**, **Fullscreen**, **Save Video (`360p` / `720p` MP4 download + copyable URL)**, **Auto-Resume** (saves active source/video/timestamp in `localStorage` so reopening the iOS Home Screen app resumes where you left off), **Playback Speed** (`0.75x` / `1x` / `1.25x` / `1.5x` / `2x`, persisted in `localStorage`), **Previous / Play-Pause / Next**.
 - **Saved Playlist Bookmarks & Per-Video Flags** persisted server-side in `data/playlists.json` and `data/video_meta.json` (shared across all devices), with icon-only queue filters (**All**, **Unplayed**, **Favorites**, **Archived**) and auto-mark-played on video end.
-- **Favorite Channels Dropdown (server-side):** Predefined channel list loaded from `data/fav_channels.json` (`/api/fav-channels`); selecting one auto-populates the search box with the channel name and loads its videos.
+- **Favorite Channels Dropdown (server-side):** Predefined channel list loaded from `data/fav_channels.json` (`/api/fav-channels`); selecting one auto-populates the search box with the channel name and loads its videos. A heart icon button next to the playing video's actions adds/removes that channel in `fav_channels.json`.
 - **Published Date & Clickable Channel Links:** Every video displays its approximate published date (`youtubetab:approximate_date`) and clickable channel name (no original description); tapping a channel name opens `/?channel=<query>&name=<display_name>` in a new browser tab with that channel prepopulated in the search box.
 - **Watch History (server-side):** Top-bar **`History`** button shows recently played videos with watched time, play count, completed status, one-tap replay, per-item remove, and clear-all, stored in `data/watch_history.json` (capped at `MAX_WATCH_HISTORY=150`).
 - **Global Favorites (server-side):** Top-bar **★** button next to `History` lists all favorited videos across every channel and playlist (with full snapshots in `data/video_meta.json`).
 - **Shared Clipboard (`Pull`):** Share any URL or text from a phone via `GET /clip?text=...` (or `/api/clip?text=...`), then tap **`Pull`** in the top bar on the iPad to view and copy it to the iOS clipboard (with one-tap **Open** / **Load Here** for YouTube URLs).
+- **Cast Mode (server-side Chromecast via `pychromecast`):** Toggle **`Cast Mode`** to discover LAN Chromecasts (`network_mode: host`) and control Play/Pause/Stop/Seek (`-15s`/`+15s`/scrubber)/Volume/Mute/Next/Prev from any iPad. Supports **`Via Pi`** (Default Media Receiver streaming from `/stream/<id>.mp4`, ad-free), **`Play Direct`** (official YouTube Chromecast app via `YouTubeController`, zero Pi bandwidth/cache), and non-destructive auto-attach (`POST /api/cast/attach`) so opening Cast Mode while a TV is already playing immediately exposes live media controls (speed control is not supported by Default Media Receiver).
 - **720p H.264/AAC MP4 remuxing & bounded LRU cache (`hd` mode, default when `ffmpeg` is available):** Downloads & remuxes native `avc1` (`136` 720p) + `mp4a` (`140` AAC-LC) tracks via `yt-dlp` + `ffmpeg -c copy -movflags +faststart` (zero re-encoding) into `data/video_cache` (bounded by `VIDEO_CACHE_MAX_MB`), served with exact RFC-7233 `206 Partial Content` + `Content-Range` so iOS 9.3.5 / 10.3.3 Safari `<video>` plays and scrubs natively without YouTube's modern JS/TLS. Falls back automatically to direct progressive MP4 proxying (`direct` mode using `yt-dlp -j` exact headers).
 - **Thumbnail proxying** (`/thumb/<video_id>.jpg`) so iOS 9.3.5 / 10.3.3 avoids expired TLS root certs on `i.ytimg.com`.
 
@@ -30,8 +31,8 @@ youtube-lite/
 ├── .dockerignore               # Excludes data/, __pycache__/, *.md from build context
 ├── .gitignore                  # Ignores __pycache__/, data/, .DS_Store
 ├── server.py                   # Python 3 stdlib HTTP server + yt-dlp/ffmpeg 720p cache & 206 proxy
-├── Dockerfile                  # python:3.12-alpine + ffmpeg + nodejs + yt-dlp[default]
-├── docker-compose.yml          # Port 3691 deployment with persistent ./data volume (Raspberry Pi / Docker)
+├── Dockerfile                  # python:3.12-alpine + ffmpeg + nodejs + yt-dlp[default] + pychromecast
+├── docker-compose.yml          # Port 3691 deployment (network_mode: host) with persistent ./data volume (Raspberry Pi / Docker)
 └── public/
     ├── index.html              # Home Screen meta tags, split-pane shell, ?v=<n> cache-busters
     ├── styles.css              # iOS 9 Safari-safe CSS (no vars/grid/gap/aspect-ratio/backdrop-filter)
@@ -72,6 +73,8 @@ Environment variables:
 | `FAV_CHANNELS_FILE` | `<DATA_DIR>/fav_channels.json` | Path to predefined favorite channels JSON (reloaded per request) |
 | `MAX_WATCH_HISTORY` | `150` | Maximum entries retained in `watch_history.json` |
 | `MAX_CLIPBOARD_LEN` | `16384` | Maximum character length stored in `clipboard.json` |
+| `LAN_BASE_URL` | auto-detected | Optional override URL (e.g. `http://192.168.1.x:3691`) passed to Chromecast in `Via Pi` mode |
+| `CAST_HOSTS` | `""` | Optional comma-separated Chromecast IPs when mDNS discovery is blocked on the LAN |
 | `DATA_DIR` | `./data` | Directory holding `playlists.json`, `video_meta.json`, `fav_channels.json`, `watch_history.json`, `clipboard.json`, and default `video_cache/` |
 | `DEBUG_LOGS` | unset | Set to `1` to enable verbose HTTP, cache, stream range, and non-error `/client-log` stdout logging (default is quiet to minimize SD-card wear) |
 
@@ -100,13 +103,21 @@ docker compose up -d --build
 | `/api/saved-playlists` | `GET`, `POST` | List or save a playlist or channel bookmark (`{"url": "...", "title": "..."}`) |
 | `/api/saved-playlists/<id>` | `DELETE` | Delete a saved playlist/channel bookmark |
 | `/api/video-meta` | `GET`, `POST` | Get or update per-video flags (`fav`, `archived`, `played`) and optional metadata snapshots (`title`, `channel`, `channel_id`, `duration`, `published_ts`, `published_date`, `youtube_url`) stored in `data/video_meta.json` |
-| `/api/fav-channels` | `GET`, `POST` | List or add predefined favorite channels (`{"name": "...", "query": "..."}`) stored in `data/fav_channels.json` |
+| `/api/fav-channels` | `GET`, `POST` | List or add predefined favorite channels or custom remote JSON feeds (`{"name": "...", "query": "...", "type": "channel"|"remote"}`) stored in `data/fav_channels.json` |
+| `/api/remote-feed?url=<https_url>[&title=...&refresh=1]` | `GET` | Fetches & caches a public remote JSON feed of YouTube links (supports unlisted videos; blocks private/local IPs for SSRF safety) |
 | `/api/fav-channels/<id>` | `DELETE` | Remove a predefined favorite channel |
 | `/api/watch-history` | `GET`, `POST`, `DELETE` | List, record (deduplicated, play count + completed, capped by `MAX_WATCH_HISTORY`), or clear watch history (`data/watch_history.json`) |
 | `/api/watch-history/<id>` | `DELETE` | Remove a single entry from watch history |
 | `/api/clip` / `/clip` | `GET`, `POST`, `DELETE` | Shared clipboard drop stored in `data/clipboard.json`. Send via `GET /clip?text=<value>` (aliases `t`, `url`, `u`) or `POST`; retrieve via `GET` (plain text on `/clip`, JSON on `/api/clip`); clear via `DELETE` |
+| `/api/cast/devices[?refresh=1]` | `GET` | Discover LAN Chromecasts via `pychromecast` mDNS (plus optional `CAST_HOSTS`); stops mDNS browser immediately after scan |
+| `/api/cast/status` | `GET` | Current active Chromecast session (`available`, `youtube_direct_available`, `active`, `device`, `app_id`, `app_name`, `source`, `title`, `player_state`, `current_time`, `duration`, `volume_level`, `volume_muted`) |
+| `/api/cast/attach` | `POST` | Non-destructively connect to a Chromecast (`{"device": "..."}`) and read live playback state without interrupting what is already playing |
+| `/api/cast/play` | `POST` | Start casting (`{"device", "video_id", "title", "mode": "remux"|"direct", "source": "pi"|"youtube", "start_time"}`) via Pi proxy or official YouTube Chromecast app |
+| `/api/cast/pause` / `/api/cast/resume` / `/api/cast/stop` | `POST` | Pause, resume, or stop active Chromecast playback (`stop` accepts `{"disconnect": true}`) |
+| `/api/cast/seek` / `/api/cast/volume` | `POST` | Seek (`{"time": <sec>}` or `{"delta": <sec>}`) and set volume/mute (`{"level": 0..100, "muted": bool}`) |
 | `/thumb/<video_id>.jpg` | `GET`, `HEAD` | Proxies `https://i.ytimg.com/vi/<video_id>/mqdefault.jpg` (cached 24h) |
 | `/stream/<video_id>.mp4[?mode=remux|direct]` | `GET`, `HEAD` | Optional `?mode=remux` (alias `hd`) or `?mode=direct` overrides server default `STREAM_MODE`; in `hd`/`remux` mode, remuxes native 720p H.264/AAC to cached `+faststart` MP4 and serves RFC-7233 `206` ranges (`416` on out-of-range); falls back to direct proxy using `yt-dlp -j` exact headers |
+| `/download/<video_id>.mp4[?quality=360|720&title=...&inline=1]` | `GET`, `HEAD` | Serves MP4 with `Content-Disposition: attachment` (or `inline` if `inline=1`) for saving/offline playback (`360` streams directly from RAM; `720` reuses/creates cached remuxed MP4) |
 | `/client-log?m=<msg>` | `GET` | Diagnostic beacon logging playback/error events + `User-Agent` to stdout (quiet for non-errors unless `DEBUG_LOGS=1`) |
 | `/*` | `GET`, `HEAD` | Static assets from `public/` (safe subpath check; `index.html` served with `Cache-Control: no-store, max-age=0` to avoid stale iOS Home Screen shells) |
 

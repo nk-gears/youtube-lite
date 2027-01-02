@@ -3,8 +3,7 @@ services:
     build: .
     container_name: youtube-lite
     restart: unless-stopped
-    ports:
-      - "3691:3691"
+    network_mode: host
     logging:
       driver: json-file
       options:
@@ -17,6 +16,10 @@ services:
       - TARGET_HEIGHT=720
       - VIDEO_CACHE_MAX_MB=600
       - MAX_CONCURRENT_YTDLP=1
+      # Optional: override base URL sent to Chromecasts (auto-detected from LAN IP otherwise)
+      # - LAN_BASE_URL=http://<server-lan-ip>:3691
+      # Optional: comma-separated static Chromecast IPs if mDNS discovery is blocked
+      # - CAST_HOSTS=
       # Optional: pre-load a public playlist on startup
       # - DEFAULT_PLAYLIST_URL=https://www.youtube.com/playlist?list=PL...
       # Optional: path to Netscape cookies.txt inside /data if needed

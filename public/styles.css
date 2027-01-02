@@ -402,6 +402,16 @@ html, body {
   color: #ff9c97;
 }
 
+.icon-btn.fav-ch-on {
+  background-color: #3f1c2e;
+  border-color: #c74a7a;
+  color: #ff77aa;
+}
+
+.icon-btn.fav-ch-on svg {
+  fill: #ff77aa;
+}
+
 /* Right Side: Upcoming Playlist Queue */
 #queue-pane {
   position: absolute;
@@ -872,6 +882,216 @@ html, body {
   color: #7a8499;
   margin-top: 10px;
   line-height: 1.35;
+}
+
+/* Cast Mode Remote Modal */
+#cast-modal-overlay {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  background-color: rgba(0, 0, 0, 0.72);
+  z-index: 55;
+}
+
+#cast-modal-box {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 440px;
+  max-width: 94%;
+  margin-left: -220px;
+  margin-top: -210px;
+  background-color: #131c2b;
+  border: 1px solid #2f5185;
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+#cast-modal-header {
+  position: relative;
+  padding: 12px 44px 12px 14px;
+  background-color: #18253a;
+  border-bottom: 1px solid #284166;
+  font-size: 15px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+#cast-modal-body {
+  padding: 14px;
+}
+
+.cast-row {
+  margin-bottom: 10px;
+  white-space: nowrap;
+}
+
+.cast-source-row {
+  margin-bottom: 12px;
+  white-space: nowrap;
+}
+
+.cast-src-btn {
+  height: 30px;
+  line-height: 28px;
+  padding: 0 10px;
+  margin: 0 5px 0 0;
+  font-size: 12px;
+}
+
+.cast-src-btn.on {
+  background-color: #1c4478;
+  border-color: #5a9bf5;
+  color: #ffffff;
+}
+
+.cast-src-note {
+  display: inline-block;
+  vertical-align: middle;
+  margin-left: 4px;
+  font-size: 11px;
+  color: #8aa5cf;
+  white-space: normal;
+}
+
+.cast-select {
+  display: inline-block;
+  vertical-align: middle;
+  height: 34px;
+  width: 215px;
+  max-width: 52%;
+  padding: 0 8px;
+  margin-right: 6px;
+  border-radius: 7px;
+  border: 1px solid #32578f;
+  background-color: #0e1624;
+  color: #e6ecf8;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.cast-mini-btn {
+  height: 34px;
+  line-height: 32px;
+  padding: 0 10px;
+  margin: 0 4px 0 0;
+  font-size: 12px;
+}
+
+#cast-state-label {
+  display: inline-block;
+  vertical-align: middle;
+  margin-left: 8px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background-color: #163052;
+  font-size: 10px;
+  font-weight: 700;
+  color: #8cc0ff;
+  text-transform: uppercase;
+}
+
+#cast-now-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #f1f5ff;
+  line-height: 1.3;
+  max-height: 40px;
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+
+.cast-seek-wrap {
+  margin-bottom: 14px;
+}
+
+#cast-seek {
+  display: block;
+  width: 100%;
+  height: 28px;
+  margin: 0;
+}
+
+.cast-time-row {
+  margin-top: 2px;
+  font-size: 12px;
+  color: #b7c8e6;
+  overflow: hidden;
+}
+
+#cast-cur-time {
+  float: left;
+}
+
+#cast-dur-time {
+  float: right;
+}
+
+.cast-transport {
+  text-align: center;
+  margin-bottom: 14px;
+  white-space: nowrap;
+}
+
+.cast-big-btn {
+  height: 42px;
+  line-height: 40px;
+  padding: 0 12px;
+  margin: 0 3px;
+  font-size: 13px;
+}
+
+.cast-play-btn {
+  padding: 0 18px;
+  font-size: 14px;
+}
+
+.cast-vol-row {
+  margin-bottom: 12px;
+  white-space: nowrap;
+}
+
+#cast-volume {
+  display: inline-block;
+  vertical-align: middle;
+  width: 62%;
+  height: 26px;
+  margin: 0 8px;
+}
+
+#cast-vol-label {
+  display: inline-block;
+  vertical-align: middle;
+  font-size: 12px;
+  color: #b7c8e6;
+  min-width: 38px;
+}
+
+.cast-speed-row {
+  padding-top: 10px;
+  border-top: 1px solid #24395a;
+}
+
+.cast-note {
+  margin-top: 4px;
+  font-size: 11px;
+  color: #7d96be;
+}
+
+#btn-cast.on {
+  background-color: #163052;
+  border-color: #4a89e8;
+  color: #9ec5ff;
+}
+
+@media (max-width: 480px) {
+  #cast-modal-box {
+    width: 94%;
+    left: 3%;
+    margin-left: 0;
+  }
 }
 
 /* Portrait iPad / Phone: stack video top, upcoming list below */

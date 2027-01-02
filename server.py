@@ -15,6 +15,7 @@ YouTube Lite Server (Python 3 stdlib + yt-dlp CLI + optional ffmpeg).
 """
 
 import glob
+import ipaddress
 import json
 import mimetypes
 import os
@@ -22,6 +23,7 @@ import posixpath
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -61,6 +63,30 @@ WATCH_HISTORY_FILE = os.path.join(DATA_DIR, "watch_history.json")
 MAX_WATCH_HISTORY = max(10, int(os.environ.get("MAX_WATCH_HISTORY", "150")))
 CLIPBOARD_FILE = os.path.join(DATA_DIR, "clipboard.json")
 MAX_CLIPBOARD_LEN = int(os.environ.get("MAX_CLIPBOARD_LEN", "16384"))
+LAN_BASE_URL = os.environ.get("LAN_BASE_URL", "").strip().rstrip("/")
+CAST_HOSTS = [h.strip() for h in os.environ.get("CAST_HOSTS", "").split(",") if h.strip()]
+
+try:
+    import pychromecast
+    from pychromecast.discovery import stop_discovery as _stop_cast_discovery
+    HAS_PYCHROMECAST = True
+    try:
+        from pychromecast.controllers.youtube import YouTubeController as _YouTubeController
+        HAS_YOUTUBE_CAST = True
+    except Exception:
+        _YouTubeController = None
+        HAS_YOUTUBE_CAST = False
+    try:
+        from pychromecast.config import APP_YOUTUBE as _APP_YOUTUBE
+    except Exception:
+        _APP_YOUTUBE = "233637DE"
+except Exception:
+    pychromecast = None
+    _stop_cast_discovery = None
+    _YouTubeController = None
+    _APP_YOUTUBE = "233637DE"
+    HAS_PYCHROMECAST = False
+    HAS_YOUTUBE_CAST = False
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,64}$")
@@ -93,6 +119,352 @@ STATIC_MIME = {
 }
 
 DEFAULT_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+
+def _detect_lan_base_url():
+    if LAN_BASE_URL:
+        return LAN_BASE_URL
+    ip = "127.0.0.1"
+    for target in (("8.8.8.8", 80), ("192.168.1.1", 80), ("10.0.0.1", 80)):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(target)
+            cand = sock.getsockname()[0]
+            if cand and not cand.startswith("127."):
+                ip = cand
+                break
+        except Exception:
+            pass
+        finally:
+            sock.close()
+    return "http://%s:%d" % (ip, LISTEN_PORT)
+
+
+class CastManager:
+    """Lazy, low-memory Chromecast controller (stops mDNS browser after each scan)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._devices = []         # list of dicts: { uuid, name, model, host, port }
+        self._devices_expires = 0
+        self._cast_infos = {}      # uuid -> CastInfo (pychromecast)
+        self._active = None        # pychromecast.Chromecast
+        self._active_uuid = ""
+        self._active_name = ""
+        self._video_id = ""
+        self._title = ""
+        self._source = "pi"        # "pi" (Default Media Receiver) | "youtube" (YouTube app)
+        self._yt_ctrl = None       # cached YouTubeController bound to self._active
+
+    def discover(self, force_refresh=False, timeout=5):
+        if not HAS_PYCHROMECAST:
+            raise RuntimeError("pychromecast is not installed on the server")
+        now = time.time()
+        with self._lock:
+            if not force_refresh and self._devices and self._devices_expires > now:
+                return list(self._devices)
+
+        known = CAST_HOSTS if CAST_HOSTS else None
+        chromecasts, browser = pychromecast.get_chromecasts(timeout=timeout, known_hosts=known)
+        try:
+            found = []
+            info_map = {}
+            for cc in chromecasts:
+                ci = cc.cast_info
+                uid = str(ci.uuid)
+                name = str(ci.friendly_name or ci.host or uid)
+                found.append({
+                    "uuid": uid,
+                    "name": name,
+                    "model": str(ci.model_name or ""),
+                    "host": str(ci.host or ""),
+                    "port": int(ci.port or 8009),
+                })
+                info_map[uid] = cc
+                # Disconnect unused probe instances immediately to keep Pi RAM low
+                if not self._active_uuid or uid != self._active_uuid:
+                    try:
+                        cc.disconnect(timeout=1)
+                    except Exception:
+                        pass
+            found.sort(key=lambda d: d["name"].lower())
+        finally:
+            try:
+                if _stop_cast_discovery and browser:
+                    _stop_cast_discovery(browser)
+            except Exception:
+                pass
+
+        with self._lock:
+            self._devices = found
+            self._cast_infos = {uid: cc.cast_info for uid, cc in info_map.items()}
+            self._devices_expires = time.time() + 60
+            return list(found)
+
+    def _resolve_device(self, device_ref=""):
+        ref = str(device_ref or "").strip()
+        target_dev = None
+        with self._lock:
+            for d in self._devices:
+                if (not ref) or d["uuid"] == ref or d["name"].lower() == ref.lower() or d["host"] == ref:
+                    target_dev = d
+                    break
+        if target_dev is None:
+            self.discover(force_refresh=True, timeout=5)
+            with self._lock:
+                for d in self._devices:
+                    if (not ref) or d["uuid"] == ref or d["name"].lower() == ref.lower() or d["host"] == ref:
+                        target_dev = d
+                        break
+        if target_dev is None:
+            raise LookupError("Chromecast device not found on LAN.")
+        return target_dev
+
+    def _connect_device(self, target_dev):
+        with self._lock:
+            need_new = (self._active is None or self._active_uuid != target_dev["uuid"])
+            old = self._active if need_new else None
+            cc = None if need_new else self._active
+
+        if old is not None:
+            try:
+                old.disconnect(timeout=2)
+            except Exception:
+                pass
+
+        if cc is None:
+            cc = pychromecast.get_chromecast_from_host(
+                (target_dev["host"], target_dev["port"], target_dev["uuid"], target_dev["model"], target_dev["name"])
+            )
+            cc.wait(timeout=10)
+            with self._lock:
+                self._active = cc
+                self._active_uuid = target_dev["uuid"]
+                self._active_name = target_dev["name"]
+                self._yt_ctrl = None
+        return cc
+
+    def attach(self, device_ref=""):
+        """Non-destructively attach to a Chromecast to control whatever is already playing."""
+        if not HAS_PYCHROMECAST:
+            raise RuntimeError("pychromecast is not installed on the server")
+        target_dev = self._resolve_device(device_ref)
+        cc = self._connect_device(target_dev)
+        mc = cc.media_controller
+        try:
+            mc.update_status()
+            if getattr(mc.status, "last_updated", None) is None:
+                time.sleep(0.8)
+        except Exception:
+            pass
+        app_id = str(getattr(cc, "app_id", None) or "")
+        st_title = str(getattr(mc.status, "title", None) or "")
+        with self._lock:
+            if app_id == _APP_YOUTUBE:
+                self._source = "youtube"
+            if st_title:
+                self._title = st_title[:140]
+        return self.status()
+
+    def play_media(self, device_ref, video_id, title="", mode="direct", start_time=0, source="pi"):
+        # Connect fresh using get_chromecast_from_host or cached CastInfo
+        if not HAS_PYCHROMECAST:
+            raise RuntimeError("pychromecast is not installed on the server")
+        use_source = "youtube" if str(source or "").strip().lower() == "youtube" else "pi"
+        if use_source == "youtube" and not HAS_YOUTUBE_CAST:
+            raise RuntimeError("YouTube direct cast controller is not available on this server")
+        target_dev = self._resolve_device(device_ref)
+        with self._lock:
+            prev_source = self._source
+        cc = self._connect_device(target_dev)
+        with self._lock:
+            yt_ctrl = self._yt_ctrl
+
+        mc = cc.media_controller
+        if use_source == "youtube":
+            if yt_ctrl is None:
+                yt_ctrl = _YouTubeController(timeout=15)
+                cc.register_handler(yt_ctrl)
+                with self._lock:
+                    self._yt_ctrl = yt_ctrl
+            try:
+                yt_ctrl.play_video(video_id)
+            except Exception:
+                # Stale Lounge session: force fresh screen_id/session once
+                yt_ctrl._session = None
+                yt_ctrl._screen_id = None
+                yt_ctrl.play_video(video_id)
+            try:
+                mc.block_until_active(timeout=12)
+            except Exception:
+                pass
+            if float(start_time or 0) >= 5:
+                try:
+                    mc.seek(float(start_time))
+                except Exception:
+                    pass
+        else:
+            if prev_source == "youtube":
+                try:
+                    cc.quit_app()
+                    time.sleep(0.5)
+                except Exception:
+                    pass
+                with self._lock:
+                    self._yt_ctrl = None
+            base = _detect_lan_base_url()
+            use_mode = "remux" if mode in ("hd", "remux") else "direct"
+            media_url = "%s/stream/%s.mp4?mode=%s" % (base, urllib.parse.quote(video_id), use_mode)
+            thumb_url = "%s/thumb/%s.jpg" % (base, urllib.parse.quote(video_id))
+            mc.play_media(
+                media_url,
+                "video/mp4",
+                title=(title or video_id)[:140],
+                thumb=thumb_url,
+                current_time=max(0, float(start_time or 0)),
+            )
+            try:
+                mc.block_until_active(timeout=12)
+            except Exception:
+                pass
+
+        with self._lock:
+            self._video_id = video_id
+            self._title = (title or video_id)[:140]
+            self._source = use_source
+        return self.status()
+
+    def _get_active(self):
+        with self._lock:
+            if self._active is None:
+                raise LookupError("No active Chromecast session")
+            return self._active
+
+    def pause(self):
+        cc = self._get_active()
+        cc.media_controller.pause()
+        return self.status()
+
+    def resume(self):
+        cc = self._get_active()
+        cc.media_controller.play()
+        return self.status()
+
+    def stop(self, disconnect=False):
+        with self._lock:
+            cc = self._active
+        if cc is not None:
+            try:
+                cc.media_controller.stop()
+            except Exception:
+                pass
+            if disconnect:
+                try:
+                    cc.quit_app()
+                except Exception:
+                    pass
+                try:
+                    cc.disconnect(timeout=2)
+                except Exception:
+                    pass
+                with self._lock:
+                    self._active = None
+                    self._active_uuid = ""
+                    self._active_name = ""
+                    self._video_id = ""
+                    self._title = ""
+                    self._source = "pi"
+                    self._yt_ctrl = None
+        return self.status()
+
+    def seek(self, target_time=None, delta=None):
+        cc = self._get_active()
+        mc = cc.media_controller
+        try:
+            mc.update_status()
+        except Exception:
+            pass
+        st = mc.status
+        if target_time is not None:
+            pos = max(0.0, float(target_time))
+        else:
+            cur = float(getattr(st, "current_time", 0) or 0)
+            pos = max(0.0, cur + float(delta or 0))
+        dur = getattr(st, "duration", None)
+        if dur and dur > 0:
+            pos = min(pos, float(dur) - 1.0) if float(dur) > 1.0 else 0.0
+        mc.seek(pos)
+        return self.status()
+
+    def set_volume(self, level=None, muted=None):
+        cc = self._get_active()
+        if level is not None:
+            v = max(0.0, min(1.0, float(level) / 100.0))
+            cc.set_volume(v)
+        if muted is not None:
+            cc.set_volume_muted(bool(muted))
+        return self.status()
+
+    def status(self):
+        if not HAS_PYCHROMECAST:
+            return {"available": False, "active": False, "error": "pychromecast not installed"}
+        with self._lock:
+            cc = self._active
+            uid = self._active_uuid
+            name = self._active_name
+            vid = self._video_id
+            title = self._title
+            source = self._source
+        if cc is None:
+            return {
+                "available": True,
+                "youtube_direct_available": HAS_YOUTUBE_CAST,
+                "active": False,
+                "device": "",
+                "device_uuid": "",
+                "source": source,
+                "lan_base_url": _detect_lan_base_url(),
+            }
+        try:
+            mc = cc.media_controller
+            st = mc.status
+            cs = cc.status
+            vol = getattr(cs, "volume_level", None)
+            adj = getattr(st, "adjusted_current_time", None)
+            cur = float(adj if adj is not None else (getattr(st, "current_time", 0) or 0))
+            app_id = str(getattr(cc, "app_id", None) or "")
+            app_name = str(getattr(cc, "app_display_name", None) or "")
+            live_source = "youtube" if app_id == _APP_YOUTUBE else source
+            return {
+                "available": True,
+                "youtube_direct_available": HAS_YOUTUBE_CAST,
+                "active": True,
+                "device": name,
+                "device_uuid": uid,
+                "app_id": app_id,
+                "app_name": app_name,
+                "video_id": vid,
+                "source": live_source,
+                "title": str(getattr(st, "title", None) or title or ""),
+                "player_state": str(getattr(st, "player_state", None) or "UNKNOWN"),
+                "idle_reason": str(getattr(st, "idle_reason", None) or ""),
+                "current_time": cur,
+                "duration": float(getattr(st, "duration", 0) or 0),
+                "volume_level": int(round(float(vol) * 100)) if vol is not None else 50,
+                "volume_muted": bool(getattr(cs, "volume_muted", False)),
+                "lan_base_url": _detect_lan_base_url(),
+            }
+        except Exception as e:
+            return {
+                "available": True,
+                "active": False,
+                "device": name,
+                "device_uuid": uid,
+                "error": str(e),
+            }
+
+
+_cast_mgr = CastManager()
 
 
 def _detect_js_runtime():
@@ -434,11 +806,189 @@ def load_fav_channels():
                     name = str(entry.get("name") or "").strip()
                     query = str(entry.get("query") or entry.get("url") or entry.get("id") or name).strip()
                     cid = str(entry.get("id") or query).strip()
+                    raw_type = str(entry.get("type") or "").strip().lower()
+                    if not raw_type:
+                        raw_type = "remote" if _is_remote_feed_url(query) else "channel"
                     if name and query:
-                        out.append({"id": cid, "name": name, "query": query})
+                        row = {"id": cid, "name": name, "query": query}
+                        if raw_type == "remote":
+                            row["type"] = "remote"
+                        out.append(row)
                 return out
         except Exception:
             return []
+
+
+def _is_remote_feed_url(raw):
+    s = str(raw or "").strip()
+    if not (s.startswith("http://") or s.startswith("https://")):
+        return False
+    try:
+        host = (urllib.parse.urlsplit(s).hostname or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"):
+        return False
+    return True
+
+
+def _validate_public_remote_url(raw):
+    s = str(raw or "").strip()
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except Exception:
+        raise ValueError("Invalid remote URL")
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Remote URL must be http:// or https://")
+    host = parsed.hostname.lower()
+    if host in ("localhost",):
+        raise ValueError("Private/local remote URLs are not allowed")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        raise RuntimeError("Could not resolve remote host: " + host)
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+            if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
+                raise ValueError("Private/local remote URLs are not allowed")
+        except ValueError as ve:
+            if "not allowed" in str(ve):
+                raise
+    return s
+
+
+def _extract_youtube_id(raw):
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if VIDEO_ID_RE.match(s) and "/" not in s and "." not in s and "?" not in s:
+        return s
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except Exception:
+        return ""
+    host = (parsed.hostname or "").lower()
+    if host == "youtu.be":
+        cand = (parsed.path or "").lstrip("/").split("/", 1)[0]
+        return cand if VIDEO_ID_RE.match(cand) else ""
+    if host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"):
+        qs = urllib.parse.parse_qs(parsed.query)
+        v = (qs.get("v", [""])[0] or "").strip()
+        if VIDEO_ID_RE.match(v):
+            return v
+        m = re.match(r"^/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{6,20})(?:[/?#]|$)", parsed.path or "")
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _parse_iso_or_ts(val):
+    if isinstance(val, (int, float)) and val > 0:
+        try:
+            ts_int = int(val)
+            dt = datetime.fromtimestamp(ts_int, tz=timezone.utc)
+            return ts_int, dt.strftime("%Y-%m-%d")
+        except (ValueError, OSError, OverflowError):
+            return 0, ""
+    s = str(val or "").strip()
+    if not s:
+        return 0, ""
+    if len(s) == 8 and s.isdigit():
+        try:
+            dt = datetime(int(s[0:4]), int(s[4:6]), int(s[6:8]), tzinfo=timezone.utc)
+            return int(dt.timestamp()), "%s-%s-%s" % (s[0:4], s[4:6], s[6:8])
+        except ValueError:
+            return 0, ""
+    try:
+        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp()), dt.strftime("%Y-%m-%d")
+    except ValueError:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})", s)
+        if m:
+            return 0, m.group(1)
+    return 0, ""
+
+
+def fetch_remote_feed(raw_url, display_title="", force_refresh=False):
+    url = _validate_public_remote_url(raw_url)
+    cache_key = "remote:" + url
+    now = time.time()
+    if not force_refresh:
+        with _cache_lock:
+            cached = _playlist_cache.get(cache_key)
+            if cached and cached[0] > now:
+                payload = dict(cached[1])
+                if display_title:
+                    payload["title"] = display_title
+                return payload
+
+    req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"}, method="GET")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw_bytes = resp.read(5 * 1024 * 1024)  # 5 MB safety cap
+    data = json.loads(raw_bytes.decode("utf-8"))
+    if isinstance(data, list):
+        entries = data
+        feed_title = display_title or "Custom Source"
+    elif isinstance(data, dict):
+        entries = data.get("items") or data.get("data") or data.get("videos") or data.get("results") or []
+        feed_title = display_title or str(data.get("title") or data.get("name") or "Custom Source")
+    else:
+        raise ValueError("Remote URL must return a JSON array or object with an items list")
+
+    items = []
+    seen = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_link = entry.get("link") or entry.get("url") or entry.get("youtube_url") or entry.get("video_url") or ""
+        vid = _extract_youtube_id(raw_link) or _extract_youtube_id(entry.get("video_id") or "")
+        if not vid or vid in seen:
+            continue
+        seen.add(vid)
+        title = str(entry.get("title") or vid).strip()[:200]
+        ch_name = str(entry.get("channel") or entry.get("author") or feed_title).strip()[:120]
+        ch_id = str(entry.get("channel_id") or "").strip()
+        dur = entry.get("duration")
+        dur_sec = int(dur) if isinstance(dur, (int, float)) and dur > 0 else 0
+        pub_ts, pub_date = 0, ""
+        for dk in ("date", "published_date", "publishedAt", "upload_date", "timestamp"):
+            if entry.get(dk):
+                pub_ts, pub_date = _parse_iso_or_ts(entry.get(dk))
+                if pub_date or pub_ts:
+                    break
+        items.append({
+            "id": vid,
+            "title": title,
+            "channel": ch_name,
+            "channel_id": ch_id if CHANNEL_ID_RE.match(ch_id) else "",
+            "duration": dur_sec,
+            "published_ts": pub_ts,
+            "published_date": pub_date,
+            "thumbnail": "/thumb/" + vid + ".jpg",
+            "stream_url": "/stream/" + vid + ".mp4",
+            "youtube_url": "https://www.youtube.com/watch?v=" + vid,
+        })
+
+    payload = {
+        "id": url,
+        "kind": "remote",
+        "title": feed_title,
+        "channel": feed_title,
+        "url": url,
+        "count": len(items),
+        "fetched_at": int(now * 1000),
+        "items": items,
+    }
+    with _cache_lock:
+        _playlist_cache[cache_key] = (now + PLAYLIST_CACHE_TTL, payload)
+    return payload
 
 
 def save_fav_channels(items):
@@ -807,6 +1357,7 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
                 "ffmpeg": HAS_FFMPEG,
                 "js_runtime": JS_RUNTIME or None,
                 "video_cache_max_mb": VIDEO_CACHE_MAX_MB,
+                "cast_available": HAS_PYCHROMECAST,
             })
             return
 
@@ -837,6 +1388,10 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
             self.handle_channel(parsed.query)
             return
 
+        if path == "/api/remote-feed" and self.command == "GET":
+            self.handle_remote_feed(parsed.query)
+            return
+
         if path == "/api/saved-playlists" or path.startswith("/api/saved-playlists/"):
             self.handle_saved_playlists(path)
             return
@@ -857,6 +1412,10 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
             self.handle_clip(parsed.query, plain_mode=(path == "/clip"))
             return
 
+        if path.startswith("/api/cast/"):
+            self.handle_cast(path[len("/api/cast/"):], parsed.query)
+            return
+
         if path.startswith("/thumb/"):
             self.proxy_thumbnail(path[len("/thumb/"):], is_head=is_head)
             return
@@ -865,6 +1424,10 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed.query)
             req_mode = (qs.get("mode", [""])[0] or "").strip().lower()
             self.proxy_video_stream(path[len("/stream/"):], is_head=is_head, requested_mode=req_mode)
+            return
+
+        if path.startswith("/download/"):
+            self.download_video(path[len("/download/"):], parsed.query, is_head=is_head)
             return
 
         self.serve_static(path, is_head=is_head)
@@ -903,6 +1466,22 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
             self.send_json(504, {"error": "Timed out fetching channel from YouTube."})
         except Exception as e:
             self.send_json(502, {"error": str(e)})
+
+    def handle_remote_feed(self, query):
+        qs = urllib.parse.parse_qs(query)
+        raw_url = (qs.get("url", [""])[0] or "").strip()
+        title = (qs.get("title", [""])[0] or "").strip()
+        force = (qs.get("refresh", [""])[0] or "") == "1"
+        if not raw_url:
+            self.send_json(400, {"error": "Provide a remote JSON URL."})
+            return
+        try:
+            payload = fetch_remote_feed(raw_url, display_title=title, force_refresh=force)
+            self.send_json(200, payload)
+        except ValueError as e:
+            self.send_json(400, {"error": str(e)})
+        except Exception as e:
+            self.send_json(502, {"error": "Failed to fetch remote feed: " + str(e)})
 
     def handle_saved_playlists(self, path):
         parts = [p for p in path.split("/") if p]
@@ -1043,15 +1622,24 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
                     self.send_json(400, {"error": "Provide channel name and query"})
                     return
                 cid = str(body.get("id") or query).strip()
+                raw_type = str(body.get("type") or "").strip().lower()
+                if not raw_type:
+                    raw_type = "remote" if _is_remote_feed_url(query) else "channel"
                 for existing in items:
                     if existing.get("id") == cid or existing.get("name", "").lower() == name.lower():
                         existing["id"] = cid
                         existing["name"] = name
                         existing["query"] = query
+                        if raw_type == "remote":
+                            existing["type"] = "remote"
+                        else:
+                            existing.pop("type", None)
                         save_fav_channels(items)
                         self.send_json(200, existing)
                         return
                 entry = {"id": cid, "name": name, "query": query}
+                if raw_type == "remote":
+                    entry["type"] = "remote"
                 items.append(entry)
                 save_fav_channels(items)
                 self.send_json(201, entry)
@@ -1200,6 +1788,75 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
 
         self.send_json(405, {"error": "Method not allowed"})
 
+    def handle_cast(self, action, query):
+        if not HAS_PYCHROMECAST:
+            self.send_json(501, {"available": False, "error": "pychromecast is not installed on this server."})
+            return
+
+        if action == "devices" and self.command == "GET":
+            qs = urllib.parse.parse_qs(query)
+            force = (qs.get("refresh", [""])[0] or "") == "1"
+            try:
+                devices = _cast_mgr.discover(force_refresh=force)
+                self.send_json(200, {"available": True, "items": devices, "lan_base_url": _detect_lan_base_url()})
+            except Exception as e:
+                self.send_json(502, {"available": True, "error": str(e), "items": []})
+            return
+
+        if action == "status" and self.command == "GET":
+            self.send_json(200, _cast_mgr.status())
+            return
+
+        if self.command != "POST":
+            self.send_json(405, {"error": "Method not allowed"})
+            return
+
+        raw = self.read_request_body() or b"{}"
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except Exception:
+            self.send_json(400, {"error": "Invalid JSON"})
+            return
+
+        try:
+            if action == "attach":
+                device = str(body.get("device") or "").strip()
+                self.send_json(200, _cast_mgr.attach(device))
+                return
+            if action == "play":
+                vid = str(body.get("video_id") or "").strip()
+                if not VIDEO_ID_RE.match(vid):
+                    self.send_json(400, {"error": "Invalid video ID"})
+                    return
+                device = str(body.get("device") or "").strip()
+                title = str(body.get("title") or vid).strip()
+                mode = str(body.get("mode") or STREAM_MODE).strip().lower()
+                source = str(body.get("source") or "pi").strip().lower()
+                start_time = body.get("start_time") or 0
+                st = _cast_mgr.play_media(device, vid, title=title, mode=mode, start_time=start_time, source=source)
+                self.send_json(200, st)
+                return
+            if action == "pause":
+                self.send_json(200, _cast_mgr.pause())
+                return
+            if action == "resume":
+                self.send_json(200, _cast_mgr.resume())
+                return
+            if action == "stop":
+                self.send_json(200, _cast_mgr.stop(disconnect=bool(body.get("disconnect"))))
+                return
+            if action == "seek":
+                self.send_json(200, _cast_mgr.seek(target_time=body.get("time"), delta=body.get("delta")))
+                return
+            if action == "volume":
+                self.send_json(200, _cast_mgr.set_volume(level=body.get("level"), muted=body.get("muted")))
+                return
+            self.send_json(404, {"error": "Unknown cast action"})
+        except LookupError as e:
+            self.send_json(404, {"error": str(e)})
+        except Exception as e:
+            self.send_json(502, {"error": str(e)})
+
     def proxy_thumbnail(self, filename, is_head=False):
         stem, _ = os.path.splitext(os.path.basename(urllib.parse.unquote(filename)))
         if not VIDEO_ID_RE.match(stem):
@@ -1239,7 +1896,12 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
         end = int(e_str) if e_str != "" else None
         return (start, end)
 
-    def _serve_local_mp4(self, video_id, file_path, is_head=False):
+    def _safe_download_filename(self, raw_title, video_id):
+        cleaned = re.sub(r"[^A-Za-z0-9._ -]+", "", str(raw_title or "")).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)[:80].strip(" .")
+        return (cleaned if cleaned else video_id) + ".mp4"
+
+    def _serve_local_mp4(self, video_id, file_path, is_head=False, extra_headers=None):
         try:
             total = os.path.getsize(file_path)
         except OSError:
@@ -1253,6 +1915,9 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Length", str(total))
                 self.send_header("Cache-Control", "public, max-age=3600")
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.send_header("Connection", "close")
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError):
@@ -1296,6 +1961,9 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
                     self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, total))
                 self.send_header("Content-Length", str(length))
                 self.send_header("Cache-Control", "public, max-age=3600")
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.send_header("Connection", "close")
                 self.end_headers()
                 if status == 206:
@@ -1343,6 +2011,39 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
         except Exception:
             return None, None
 
+    def download_video(self, filename, query, is_head=False):
+        stem, _ = os.path.splitext(os.path.basename(urllib.parse.unquote(filename)))
+        if not VIDEO_ID_RE.match(stem):
+            self.send_text(400, "Invalid video ID")
+            return
+        qs = urllib.parse.parse_qs(query)
+        quality = (qs.get("quality", ["360"])[0] or "360").strip().lower()
+        inline = (qs.get("inline", [""])[0] or "") == "1"
+        raw_title = (qs.get("title", [""])[0] or "").strip()
+        dl_name = self._safe_download_filename(raw_title, stem)
+        disp = "inline" if inline else ('attachment; filename="%s"' % dl_name)
+        extra = {"Content-Disposition": disp}
+
+        if quality == "720" and HAS_FFMPEG:
+            try:
+                cached_path = ensure_cached_mp4(stem)
+                self._serve_local_mp4(stem, cached_path, is_head=is_head, extra_headers=extra)
+                return
+            except Exception as e:
+                print("[download] 720p fallback to direct 360p for %s: %s" % (stem, e), flush=True)
+
+        # Default 360p (format 18) streams directly through RAM with zero disk writes
+        for attempt in (0, 1):
+            try:
+                upstream_url, mime, base_headers, cached_size = resolve_stream_info(stem, force_refresh=(attempt == 1))
+            except Exception as e:
+                self.send_text(502, "Failed to resolve video: " + str(e))
+                return
+            result = self._stream_upstream(stem, upstream_url, mime, base_headers, cached_size, is_head=is_head, extra_headers=extra)
+            if result == "retry" and attempt == 0:
+                continue
+            return
+
     def proxy_video_stream(self, filename, is_head=False, requested_mode=""):
         stem, _ = os.path.splitext(os.path.basename(urllib.parse.unquote(filename)))
         if not VIDEO_ID_RE.match(stem):
@@ -1377,7 +2078,7 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
                 continue
             return
 
-    def _stream_upstream(self, video_id, upstream_url, mime, base_headers, cached_size=None, is_head=False):
+    def _stream_upstream(self, video_id, upstream_url, mime, base_headers, cached_size=None, is_head=False, extra_headers=None):
         raw_range = self.headers.get("Range")
         parsed_range = self._parse_range(raw_range)
 
@@ -1397,6 +2098,9 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Length", str(total))
                 self.send_header("Cache-Control", "public, max-age=3600")
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.send_header("Connection", "close")
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError):
@@ -1468,6 +2172,9 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
                     self.send_header("Content-Range", "bytes %d-%d/%d" % (explicit_start, explicit_end, total_len))
                     self.send_header("Content-Length", str(expected_len))
                     self.send_header("Cache-Control", "public, max-age=3600")
+                    if extra_headers:
+                        for hk, hv in extra_headers.items():
+                            self.send_header(hk, hv)
                     self.send_header("Connection", "close")
                     self.end_headers()
                     _dlog("[stream] GET %s Range=%s -> 206 %d-%d/%d" % (video_id, raw_range, explicit_start, explicit_end, total_len))
@@ -1480,6 +2187,9 @@ class YouTubeLiteHandler(BaseHTTPRequestHandler):
                     if up_cr:
                         self.send_header("Content-Range", up_cr)
                     self.send_header("Cache-Control", "public, max-age=3600")
+                    if extra_headers:
+                        for hk, hv in extra_headers.items():
+                            self.send_header(hk, hv)
                     self.send_header("Connection", "close")
                     self.end_headers()
                     _dlog("[stream] GET %s Range=%s -> %d" % (video_id, raw_range, up_status))
